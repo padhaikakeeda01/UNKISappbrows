@@ -44,7 +44,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-// Shared leak-free WebView & state host so playback survives Activity swipe-away (like Edge)
+// Shared leak-free WebView & state host: stays alive in background (Recents intact), dies instantly when removed from Recents
 object UnkisEngine {
 
     interface HostCallback {
@@ -75,6 +75,10 @@ object UnkisEngine {
 
     @Volatile
     var isAppInForeground: Boolean = false
+        private set
+
+    @Volatile
+    var isShuttingDown: Boolean = false
         private set
 
     private var isStateLoaded = false
@@ -157,6 +161,7 @@ object UnkisEngine {
     @SuppressLint("SetJavaScriptEnabled")
     fun attachHost(activity: MainActivity, callback: HostCallback): Boolean {
         init(activity)
+        isShuttingDown = false
         host = callback
 
         val existing = webView
@@ -336,33 +341,51 @@ object UnkisEngine {
     fun detachHost(keepWebViewAlive: Boolean) {
         host = null
         val wv = webView
-        if (keepWebViewAlive && wv != null) {
+        if (!isShuttingDown && keepWebViewAlive && wv != null) {
             (wv.parent as? ViewGroup)?.removeView(wv)
             appContext?.let { contextWrapper?.baseContext = it }
             wv.allowBackgroundPlay = isVideoPlaying || MediaPlaybackService.isRunning
         } else {
-            destroyWebView()
+            destroyWebViewNow()
         }
     }
 
-    fun destroyWebView() {
-        mainHandler.post {
+    // Called synchronously on Recents removal so nothing can re-trigger the service
+    fun beginTaskShutdown() {
+        isShuttingDown = true
+        isVideoPlaying = false
+        MediaPlaybackService.isCurrentlyPlaying = false
+        mainHandler.removeCallbacksAndMessages(null)
+        host?.onMediaPlayingChanged(false)
+        destroyWebViewNow()
+    }
+
+    fun destroyWebViewNow() {
+        val cleanup = {
             isVideoPlaying = false
-            val wv = webView ?: return@post
+            val wv = webView
             webView = null
-            try {
-                wv.allowBackgroundPlay = false
-                wv.stopLoading()
-                wv.evaluateJavascript(
-                    "(function(){ document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch(e){} }); })();",
-                    null
-                )
-                wv.loadUrl("about:blank")
-                wv.clearHistory()
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.destroy()
-            } catch (_: Exception) {}
+            if (wv != null) {
+                try {
+                    wv.allowBackgroundPlay = false
+                    wv.stopLoading()
+                    wv.evaluateJavascript(
+                        "(function(){ document.querySelectorAll('video,audio').forEach(v => { try { v.pause(); v.muted = true; } catch(e){} }); })();",
+                        null
+                    )
+                    wv.onPause()
+                    wv.loadUrl("about:blank")
+                    wv.clearHistory()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.destroy()
+                } catch (_: Exception) {}
+            }
             contextWrapper = null
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+        } else {
+            mainHandler.post { cleanup() }
         }
     }
 
@@ -384,14 +407,17 @@ object UnkisEngine {
     }
 
     fun setPlayingFlag(playing: Boolean) {
+        if (isShuttingDown && playing) return
         isVideoPlaying = playing
         webView?.allowBackgroundPlay = playing || MediaPlaybackService.isRunning
         mainHandler.post { host?.onMediaPlayingChanged(playing) }
     }
 
     fun pushMediaStateNow() {
+        if (isShuttingDown) return
         val wv = webView ?: return
         mainHandler.post {
+            if (isShuttingDown) return@post
             try {
                 wv.evaluateJavascript("if (window._unkisPushMediaNow) window._unkisPushMediaNow();", null)
             } catch (_: Exception) {}
@@ -416,6 +442,7 @@ object UnkisEngine {
     }
 
     fun togglePlayPause() {
+        if (isShuttingDown) return
         mainHandler.post {
             val wv = webView ?: return@post
             try {
@@ -428,6 +455,7 @@ object UnkisEngine {
     }
 
     fun skipPrevious() {
+        if (isShuttingDown) return
         mainHandler.post {
             val wv = webView ?: return@post
             if (wv.visibility != View.VISIBLE && hasHost) return@post
@@ -467,6 +495,7 @@ object UnkisEngine {
     }
 
     fun skipNext() {
+        if (isShuttingDown) return
         mainHandler.post {
             val wv = webView ?: return@post
             if (wv.visibility != View.VISIBLE && hasHost) return@post
@@ -599,6 +628,7 @@ object UnkisEngine {
         artist: String,
         artworkUrl: String
     ) {
+        if (isShuttingDown) return
         val ctx = appContext ?: return
         if (!playing && !MediaPlaybackService.isRunning) return
 
@@ -628,7 +658,9 @@ object UnkisEngine {
     class MediaBridge {
         @JavascriptInterface
         fun onMediaState(playing: Boolean, title: String, artist: String, artworkUrl: String) {
+            if (isShuttingDown) return
             mainHandler.post {
+                if (isShuttingDown) return@post
                 isVideoPlaying = playing
                 webView?.allowBackgroundPlay = playing || MediaPlaybackService.isRunning
                 host?.onMediaPlayingChanged(playing)
@@ -638,7 +670,9 @@ object UnkisEngine {
 
         @JavascriptInterface
         fun clearMediaState() {
+            if (isShuttingDown) return
             mainHandler.post {
+                if (isShuttingDown) return@post
                 if (isVideoPlaying || MediaPlaybackService.isRunning || MediaPlaybackService.isCurrentlyPlaying) {
                     isVideoPlaying = false
                     MediaPlaybackService.isCurrentlyPlaying = false
@@ -1086,7 +1120,6 @@ object UnkisEngine {
                     try {
                         if (!window.UnkisMedia) return;
 
-                        // Leaving YouTube playback page (Back to Search / Home) immediately clears card & service
                         if (isYouTube && !isYouTubePlaybackPage()) {
                             const shouldClear = (window._unkisLastMediaKey !== '') || Boolean(forceCheckClear);
                             window._unkisHasActiveVideo = false;
@@ -1101,7 +1134,6 @@ object UnkisEngine {
                         const active = Boolean(getRealActiveVideo());
                         window._unkisHasActiveVideo = active;
 
-                        // Never create a media card until a real video has actually started playing
                         if (!active && window._unkisLastMediaKey === '') return;
 
                         const info = extractMediaMetadata();
@@ -1465,7 +1497,7 @@ object UnkisEngine {
     }
 }
 
-// Foreground Media Service: Edge-style stay-alive when playing, clean instant stop when idle
+// Foreground Media Service: stays alive in background (while in Recents), dies completely on Recents swipe/Clear All
 class MediaPlaybackService : Service() {
 
     companion object {
@@ -1532,6 +1564,8 @@ class MediaPlaybackService : Service() {
     private var currentArtist = "UNKIS Browser"
     private var isPlaying = false
     private var hasStartedForeground = false
+    private var isStopping = false
+    private var isSessionReleased = false
 
     private var requestedArtworkUrl = ""
     private var cachedArtworkUrl = ""
@@ -1541,7 +1575,7 @@ class MediaPlaybackService : Service() {
 
     private val idleStopRunnable = Runnable {
         if (!isPlaying && !UnkisEngine.isAppInForeground) {
-            stopAndClear(notifyWebView = true, allowDestroyDetached = true)
+            stopAndClear(notifyWebView = true, forceDestroyWebView = false)
         }
     }
 
@@ -1562,6 +1596,7 @@ class MediaPlaybackService : Service() {
         mediaSession = MediaSession(this, "UNKISMediaSession").apply {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
+                    if (isStopping || UnkisEngine.isShuttingDown) return
                     mainHandler.removeCallbacks(idleStopRunnable)
                     isPlaying = true
                     isCurrentlyPlaying = true
@@ -1571,6 +1606,7 @@ class MediaPlaybackService : Service() {
                 }
 
                 override fun onPause() {
+                    if (isStopping || UnkisEngine.isShuttingDown) return
                     isPlaying = false
                     isCurrentlyPlaying = false
                     UnkisEngine.setPlayingFlag(false)
@@ -1582,22 +1618,24 @@ class MediaPlaybackService : Service() {
                 }
 
                 override fun onSkipToPrevious() {
+                    if (isStopping || UnkisEngine.isShuttingDown) return
                     mainHandler.removeCallbacks(idleStopRunnable)
                     UnkisEngine.skipPrevious()
                 }
 
                 override fun onSkipToNext() {
+                    if (isStopping || UnkisEngine.isShuttingDown) return
                     mainHandler.removeCallbacks(idleStopRunnable)
                     UnkisEngine.skipNext()
                 }
 
                 override fun onStop() {
-                    stopAndClear(notifyWebView = true, allowDestroyDetached = true)
+                    stopAndClear(notifyWebView = true, forceDestroyWebView = false)
                 }
 
                 override fun onCustomAction(action: String, extras: Bundle?) {
                     if (action == ACTION_CUSTOM_STOP) {
-                        stopAndClear(notifyWebView = true, allowDestroyDetached = true)
+                        stopAndClear(notifyWebView = true, forceDestroyWebView = false)
                     }
                 }
             })
@@ -1606,8 +1644,13 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (isStopping || UnkisEngine.isShuttingDown || intent == null) {
+            stopAndClear(notifyWebView = false, forceDestroyWebView = UnkisEngine.isShuttingDown || !UnkisEngine.hasHost)
+            return START_NOT_STICKY
+        }
+
         isRunning = true
-        when (intent?.action) {
+        when (intent.action) {
             ACTION_IDLE_CANCEL -> {
                 mainHandler.removeCallbacks(idleStopRunnable)
             }
@@ -1641,21 +1684,21 @@ class MediaPlaybackService : Service() {
             }
             ACTION_STOP -> {
                 val fromAppClose = intent.getBooleanExtra("from_app_close", false)
-                stopAndClear(notifyWebView = !fromAppClose, allowDestroyDetached = true)
+                stopAndClear(notifyWebView = !fromAppClose, forceDestroyWebView = false)
                 return START_NOT_STICKY
             }
             else -> {
-                val newTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: currentTitle
-                val newArtist = intent?.getStringExtra("artist")?.takeIf { it.isNotBlank() } ?: "UNKIS Browser"
-                val newPlaying = intent?.getBooleanExtra("playing", true) ?: true
-                val newArtworkUrl = intent?.getStringExtra("artwork")?.trim().orEmpty()
+                val newTitle = intent.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: currentTitle
+                val newArtist = intent.getStringExtra("artist")?.takeIf { it.isNotBlank() } ?: "UNKIS Browser"
+                val newPlaying = intent.getBooleanExtra("playing", true)
+                val newArtworkUrl = intent.getStringExtra("artwork")?.trim().orEmpty()
 
                 val metaUnchanged = hasStartedForeground &&
                     newTitle == currentTitle &&
                     newArtist == currentArtist &&
                     newPlaying == isPlaying &&
                     newArtworkUrl == requestedArtworkUrl
-                if (metaUnchanged) return START_STICKY
+                if (metaUnchanged) return START_NOT_STICKY
 
                 currentTitle = newTitle
                 currentArtist = newArtist
@@ -1682,15 +1725,15 @@ class MediaPlaybackService : Service() {
                 updateMediaSessionAndNotification()
             }
         }
-        return if (isPlaying) START_STICKY else START_NOT_STICKY
+        // START_NOT_STICKY prevents Android from resurrecting the service/notification after Recents swipe
+        return START_NOT_STICKY
     }
 
+    // Recents swipe / Clear All => stop everything immediately (audio, Dynamic Island, 1 app active, WebView)
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        if (isPlaying || isCurrentlyPlaying || UnkisEngine.isVideoPlaying) {
-            return
-        }
-        stopAndClear(notifyWebView = false, allowDestroyDetached = !UnkisEngine.hasHost)
+        UnkisEngine.beginTaskShutdown()
+        stopAndClear(notifyWebView = false, forceDestroyWebView = true)
     }
 
     private fun scheduleIdleTimer() {
@@ -1698,10 +1741,33 @@ class MediaPlaybackService : Service() {
         mainHandler.postDelayed(idleStopRunnable, IDLE_STOP_DELAY_MS)
     }
 
-    private fun stopAndClear(notifyWebView: Boolean, allowDestroyDetached: Boolean) {
+    private fun releaseMediaSessionSafely() {
+        if (isSessionReleased) return
+        isSessionReleased = true
+        try {
+            if (::mediaSession.isInitialized) {
+                mediaSession.setPlaybackState(
+                    PlaybackState.Builder()
+                        .setState(PlaybackState.STATE_NONE, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
+                        .build()
+                )
+                mediaSession.setMetadata(null)
+                mediaSession.isActive = false
+                mediaSession.release()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun stopAndClear(notifyWebView: Boolean, forceDestroyWebView: Boolean) {
+        if (isStopping) return
+        isStopping = true
         mainHandler.removeCallbacks(idleStopRunnable)
         if (notifyWebView) {
-            UnkisEngine.onStoppedByService()
+            if (forceDestroyWebView) {
+                UnkisEngine.beginTaskShutdown()
+            } else {
+                UnkisEngine.onStoppedByService()
+            }
         }
         isRunning = false
         hasStartedForeground = false
@@ -1711,27 +1777,21 @@ class MediaPlaybackService : Service() {
         cachedArtworkUrl = ""
         currentArtwork = null
         releaseWakeLock()
-        try {
-            mediaSession.setPlaybackState(
-                PlaybackState.Builder()
-                    .setState(PlaybackState.STATE_STOPPED, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
-                    .build()
-            )
-            mediaSession.isActive = false
-        } catch (_: Exception) {}
+        releaseMediaSessionSafely()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         } else {
             @Suppress("DEPRECATION")
-            stopForeground(true)
+            try { stopForeground(true) } catch (_: Exception) {}
         }
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.cancel(NOTIFICATION_ID)
+            nm?.cancelAll()
         } catch (_: Exception) {}
 
-        if (allowDestroyDetached && !UnkisEngine.hasHost) {
-            UnkisEngine.destroyWebView()
+        if (forceDestroyWebView || !UnkisEngine.hasHost) {
+            UnkisEngine.destroyWebViewNow()
         }
         stopSelf()
     }
@@ -1863,7 +1923,7 @@ class MediaPlaybackService : Service() {
                 val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@execute
 
                 mainHandler.post {
-                    if (isRunning && url == requestedArtworkUrl) {
+                    if (isRunning && !isStopping && !UnkisEngine.isShuttingDown && url == requestedArtworkUrl) {
                         cachedArtworkUrl = url
                         currentArtwork = bmp
                         updateMediaSessionAndNotification()
@@ -1893,6 +1953,7 @@ class MediaPlaybackService : Service() {
     }
 
     private fun updateMediaSessionAndNotification() {
+        if (isStopping || UnkisEngine.isShuttingDown || isSessionReleased) return
         try {
             if (isPlaying) {
                 if (wakeLock?.isHeld == false) wakeLock?.acquire(4 * 60 * 60 * 1000L)
@@ -2033,9 +2094,16 @@ class MediaPlaybackService : Service() {
         requestedArtworkUrl = ""
         artworkExecutor.shutdownNow()
         releaseWakeLock()
+        releaseMediaSessionSafely()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        } else {
+            @Suppress("DEPRECATION")
+            try { stopForeground(true) } catch (_: Exception) {}
+        }
         try {
-            mediaSession.isActive = false
-            mediaSession.release()
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(NOTIFICATION_ID)
         } catch (_: Exception) {}
         super.onDestroy()
     }
@@ -3034,7 +3102,8 @@ class MainActivity : AppCompatActivity(), UnkisEngine.HostCallback {
         }
 
         val mediaPlayingNow = UnkisEngine.isVideoPlaying || MediaPlaybackService.isCurrentlyPlaying
-        val keepAlive = isChangingConfigurations || (mediaPlayingNow && MediaPlaybackService.isRunning)
+        val keepAlive = !UnkisEngine.isShuttingDown &&
+            (isChangingConfigurations || (!isFinishing && mediaPlayingNow && MediaPlaybackService.isRunning))
 
         if (!keepAlive) {
             MediaPlaybackService.stopFromApp(applicationContext)

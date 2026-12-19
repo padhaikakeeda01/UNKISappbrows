@@ -6,6 +6,7 @@ import android.app.*
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.MutableContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
@@ -43,24 +44,1375 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-// Foreground Media Service: Thumbnail + UNKIS Logo + Prev / Play-Pause / Next / Stop (No Seek Bar)
+// Shared leak-free WebView & state host so playback survives Activity swipe-away (like Edge)
+object UnkisEngine {
+
+    interface HostCallback {
+        fun onMediaPlayingChanged(playing: Boolean)
+        fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?)
+        fun onHideFullscreen()
+        fun getOrientation(): Int
+        fun getDisplayMetrics(): android.util.DisplayMetrics
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var appContext: Context? = null
+    private var contextWrapper: MutableContextWrapper? = null
+
+    var webView: BackgroundWebView? = null
+        private set
+
+    @Volatile
+    var host: HostCallback? = null
+        private set
+
+    val hasHost: Boolean
+        get() = host != null
+
+    @Volatile
+    var isVideoPlaying: Boolean = false
+        private set
+
+    @Volatile
+    var isAppInForeground: Boolean = false
+        private set
+
+    private var isStateLoaded = false
+    private var lastSavedStateKey = ""
+    private var defaultMobileUa = ""
+    private var desktopUa = ""
+
+    val tabUrls = arrayOf("", "", "")
+    val tabNames = arrayOf("Empty Tab", "Empty Tab", "Empty Tab")
+    val desktopMode = booleanArrayOf(false, false, false)
+    var activeTab = 0
+
+    private val emptyBytes = ByteArray(0)
+    private val emptyJsonBytes = "{}".toByteArray(Charsets.UTF_8)
+
+    private val fastAllowHosts = hashSetOf(
+        "ytimg.com", "gstatic.com", "fonts.googleapis.com",
+        "fonts.gstatic.com", "accounts.google.com", "lh3.googleusercontent.com"
+    )
+
+    private val adHosts = hashSetOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "adservice.google.com", "pagead2.googlesyndication.com", "ads.youtube.com",
+        "tpc.googlesyndication.com", "ade.googlesyndication.com", "fundingchoicesmessages.google.com",
+        "googleads.g.doubleclick.net", "securepubads.g.doubleclick.net", "pubads.g.doubleclick.net",
+        "static.doubleclick.net", "cm.g.doubleclick.net", "stats.g.doubleclick.net",
+        "ad.doubleclick.net", "fls.doubleclick.net", "imasdk.googleapis.com",
+        "2mdn.net", "s0.2mdn.net", "s1.2mdn.net", "innovid.com", "fwmrm.net",
+        "app-measurement.com", "adobedtm.com", "assets.adobedtm.com", "segment.io",
+        "api.segment.io", "adnxs.com", "advertising.com", "taboola.com", "outbrain.com",
+        "mgid.com", "scorecardresearch.com", "zedo.com", "popads.net", "popcash.net",
+        "propellerads.com", "exoclick.com", "exosrv.com", "adsterra.com",
+        "highperformanceformat.com", "profitabledisplaynetwork.com", "topcreativeformat.com",
+        "juicyads.com", "trafficjunky.net", "hilltopads.net", "admaven.com", "clickadu.com",
+        "monetag.com", "richads.com", "revcontent.com", "criteo.com", "criteo.net",
+        "pubmatic.com", "rubiconproject.com", "openx.net", "casalemedia.com", "indexww.com",
+        "adsafeprotected.com", "moatads.com", "amazon-adsystem.com", "aax.amazon-adsystem.com",
+        "media.net", "bidswitch.net", "smartadserver.com", "yieldmo.com", "sharethrough.com",
+        "33across.com", "unityads.unity3d.com", "applovin.com", "vungle.com", "chartboost.com",
+        "inmobi.com", "ironsrc.com", "supersonicads.com", "tapjoy.com", "adcolony.com",
+        "facebook.net", "connect.facebook.net", "an.facebook.com", "ads-twitter.com",
+        "analytics.google.com", "google-analytics.com", "googletagmanager.com",
+        "analytics.tiktok.com", "ads.tiktok.com", "bat.bing.com", "hotjar.com",
+        "mixpanel.com", "appsflyer.com", "adjust.com", "branch.io", "quantserve.com",
+        "omtrdc.net", "sc.omtrdc.net", "demdex.net", "everesttech.net", "adroll.com",
+        "teads.tv", "spotxchange.com", "triplelift.com", "gumgum.com", "sovrn.com",
+        "lijit.com", "shareaholic.com", "addthis.com", "clarity.ms", "onesignal.com",
+        "pushwoosh.com", "onclickads.net", "onclkds.com", "syndication.realsrv.com",
+        "realsrv.com", "syndication.exdynsrv.com", "exdynsrv.com", "a.magsrv.com",
+        "magsrv.com", "creative.xlivrdr.com", "plugrush.com", "trafficfactory.biz",
+        "tsyndicate.com", "ad-delivery.net", "adform.net", "serving-sys.com",
+        "flashtalking.com", "doubleverify.com", "adsrvr.org", "rlcdn.com", "agkn.com",
+        "bluekai.com", "krxd.net", "exelator.com", "mathtag.com", "turn.com", "simpli.fi",
+        "stackadapt.com", "zemanta.com", "nativo.com", "dianomi.com", "colombiaonline.com",
+        "clmbtech.com", "adgebra.co.in", "timesinternet.in"
+    )
+
+    private val adUrlKeywords = arrayOf(
+        "/pagead/", "/api/stats/ads", "/ptracking", "/get_midroll_info",
+        "/youtubei/v1/player/ad_break", "adformat=", "&oad=", "ad_type=",
+        "doubleclick", "googlesyndication", "googleadservices", "/ads?",
+        "/adserver/", "/adclick", "popunder", "banner_ad", "/vast", "/vmap",
+        "/ima3", "imasdk", "/ad_break", "/ad-break", "/addecision", "ad_decision",
+        "ad_pod", "/ssai/beacon", "/adbeacon", "ad_tracking", "adtrack"
+    )
+
+    private val jsonAdKeywords = arrayOf(
+        "/api/", "ad_break", "ad-break", "addecision", "ad_decision", "midroll", "ad_pod"
+    )
+
+    fun init(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        if (!isStateLoaded) {
+            loadSavedState(ctx)
+            isStateLoaded = true
+        }
+    }
+
+    // Returns true if an already-loaded live WebView session was resumed without reloading
+    @SuppressLint("SetJavaScriptEnabled")
+    fun attachHost(activity: MainActivity, callback: HostCallback): Boolean {
+        init(activity)
+        host = callback
+
+        val existing = webView
+        if (existing != null) {
+            contextWrapper?.baseContext = activity
+            (existing.parent as? ViewGroup)?.removeView(existing)
+            existing.allowBackgroundPlay = isVideoPlaying || MediaPlaybackService.isRunning
+            val curUrl = existing.url
+            return tabUrls[activeTab].isNotEmpty() && !curUrl.isNullOrBlank() && curUrl != "about:blank"
+        }
+
+        val wrapper = MutableContextWrapper(activity)
+        contextWrapper = wrapper
+        val am = activity.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+
+        val created = BackgroundWebView(wrapper).apply {
+            setBackgroundColor(Color.parseColor("#0D0D0F"))
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            allowBackgroundPlay = false
+            addJavascriptInterface(MediaBridge(), "UnkisMedia")
+
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+
+            defaultMobileUa = settings.userAgentString
+                .replace("; wv", "")
+                .replace(Regex("\\s+Version/[\\d.]+"), "")
+            desktopUa = buildDesktopUa(defaultMobileUa)
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                cacheMode = WebSettings.LOAD_DEFAULT
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(false)
+                setNeedInitialFocus(false)
+                @Suppress("DEPRECATION")
+                setGeolocationEnabled(false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !am.isLowRamDevice) {
+                    offscreenPreRaster = true
+                }
+                userAgentString = defaultMobileUa
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    val scheme = uri.scheme?.lowercase() ?: return false
+                    if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob" || scheme == "data") {
+                        return false
+                    }
+                    if (scheme == "intent") {
+                        try {
+                            val parsed = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                            val fallback = parsed.getStringExtra("browser_fallback_url")
+                            if (fallback != null && (fallback.startsWith("https://") || fallback.startsWith("http://"))) {
+                                view?.loadUrl(fallback)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    return true
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    val scheme = uri.scheme?.lowercase() ?: return null
+                    if (scheme != "http" && scheme != "https") return null
+                    val reqHost = uri.host?.lowercase()?.trimEnd('.') ?: return null
+
+                    if (matchesDomainSet(reqHost, fastAllowHosts)) return null
+
+                    if (matchesDomainSet(reqHost, adHosts)) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
+                    }
+
+                    if (!request.isForMainFrame) {
+                        val fullUrl = uri.toString().lowercase()
+                        if (isProtectedStreamUrl(fullUrl)) return null
+                        for (kw in adUrlKeywords) {
+                            if (fullUrl.contains(kw)) {
+                                val wantsJson = jsonAdKeywords.any { fullUrl.contains(it) }
+                                return if (wantsJson) {
+                                    WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(emptyJsonBytes))
+                                } else {
+                                    WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
+                                }
+                            }
+                        }
+                    }
+                    return null
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    injectAdBlockerAndBackgroundPlay(view, desktopMode[activeTab])
+                }
+
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    injectAdBlockerAndBackgroundPlay(view, desktopMode[activeTab])
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    injectAdBlockerAndBackgroundPlay(view, desktopMode[activeTab])
+                    if (view != null && view.visibility == View.VISIBLE && url != null && url != "about:blank" && url == view.url) {
+                        tabUrls[activeTab] = url
+                        val hostName = Uri.parse(url).host?.removePrefix("m.")?.removePrefix("www.")
+                            ?.substringBefore(".")?.replaceFirstChar { it.uppercase() } ?: "Web"
+                        if (tabNames[activeTab] == "Empty Tab" || tabNames[activeTab] == "Loading...") {
+                            tabNames[activeTab] = hostName
+                        }
+                        saveState()
+                    }
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    request ?: return
+                    val protectedMedia = request.resources.filter {
+                        it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                    }.toTypedArray()
+                    mainHandler.post {
+                        try {
+                            if (protectedMedia.isNotEmpty()) {
+                                request.grant(protectedMedia)
+                            } else {
+                                request.deny()
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    super.onReceivedTitle(view, title)
+                    val curUrl = view?.url ?: return
+                    if (curUrl == "about:blank" || !curUrl.startsWith("http")) return
+                    if (!title.isNullOrBlank() && !title.startsWith("http")) {
+                        val clean = title.replace(" - YouTube", "").trim()
+                        if (clean.isNotEmpty()) {
+                            tabNames[activeTab] = clean.take(18)
+                        }
+                    }
+                }
+
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    val h = host
+                    if (h != null) {
+                        h.onShowFullscreen(view, callback)
+                    } else {
+                        callback?.onCustomViewHidden()
+                    }
+                }
+
+                override fun onHideCustomView() {
+                    host?.onHideFullscreen()
+                }
+            }
+        }
+        webView = created
+        return false
+    }
+
+    fun detachHost(keepWebViewAlive: Boolean) {
+        host = null
+        val wv = webView
+        if (keepWebViewAlive && wv != null) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            appContext?.let { contextWrapper?.baseContext = it }
+            wv.allowBackgroundPlay = isVideoPlaying || MediaPlaybackService.isRunning
+        } else {
+            destroyWebView()
+        }
+    }
+
+    fun destroyWebView() {
+        mainHandler.post {
+            isVideoPlaying = false
+            val wv = webView ?: return@post
+            webView = null
+            try {
+                wv.allowBackgroundPlay = false
+                wv.stopLoading()
+                wv.evaluateJavascript(
+                    "(function(){ document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch(e){} }); })();",
+                    null
+                )
+                wv.loadUrl("about:blank")
+                wv.clearHistory()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            } catch (_: Exception) {}
+            contextWrapper = null
+        }
+    }
+
+    fun setAppInForeground(foreground: Boolean) {
+        isAppInForeground = foreground
+        val wv = webView ?: return
+        mainHandler.post {
+            try {
+                if (foreground) {
+                    wv.evaluateJavascript(
+                        "window._unkisAppBg = false; if (window._unkisTickNow) window._unkisTickNow();",
+                        null
+                    )
+                } else {
+                    wv.evaluateJavascript("window._unkisAppBg = true;", null)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun setPlayingFlag(playing: Boolean) {
+        isVideoPlaying = playing
+        webView?.allowBackgroundPlay = playing || MediaPlaybackService.isRunning
+        mainHandler.post { host?.onMediaPlayingChanged(playing) }
+    }
+
+    fun pushMediaStateNow() {
+        val wv = webView ?: return
+        mainHandler.post {
+            try {
+                wv.evaluateJavascript("if (window._unkisPushMediaNow) window._unkisPushMediaNow();", null)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun onStoppedByService() {
+        mainHandler.post {
+            isVideoPlaying = false
+            webView?.allowBackgroundPlay = false
+            host?.onMediaPlayingChanged(false)
+            val wv = webView
+            if (wv != null) {
+                try {
+                    wv.evaluateJavascript(
+                        "(function(){ document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch(e){} }); window._unkisLastMediaKey = ''; window._unkisHasActiveVideo = false; })();",
+                        null
+                    )
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        mainHandler.post {
+            val wv = webView ?: return@post
+            try {
+                wv.evaluateJavascript(
+                    "(function(){ const vs = Array.from(document.querySelectorAll('video')); const v = vs.find(x => !x.paused) || vs.find(x => x.readyState >= 1) || vs[0]; if(v){ if(v.paused) v.play(); else v.pause(); } })();",
+                    null
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun skipPrevious() {
+        mainHandler.post {
+            val wv = webView ?: return@post
+            if (wv.visibility != View.VISIBLE && hasHost) return@post
+            val prevJs = """
+                (function() {
+                    const vs = Array.from(document.querySelectorAll('video'));
+                    const v = vs.find(x => !x.paused) || vs[0];
+                    if (v && v.currentTime > 4) {
+                        v.currentTime = 0;
+                        return 'RESTART';
+                    }
+                    const selectors = [
+                        '.ytp-prev-button',
+                        'button[aria-label*="Previous video" i]',
+                        '.player-controls-middle button[aria-label*="Previous" i]',
+                        '[data-testid*="prev" i]'
+                    ];
+                    for (let i = 0; i < selectors.length; i++) {
+                        const b = document.querySelector(selectors[i]);
+                        if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
+                            b.click();
+                            return 'CLICKED';
+                        }
+                    }
+                    return 'BACK';
+                })();
+            """.trimIndent()
+            try {
+                wv.evaluateJavascript(prevJs) { raw ->
+                    val res = raw?.trim()?.removeSurrounding("\"") ?: ""
+                    if (res == "BACK" && wv.canGoBack()) {
+                        wv.goBack()
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun skipNext() {
+        mainHandler.post {
+            val wv = webView ?: return@post
+            if (wv.visibility != View.VISIBLE && hasHost) return@post
+            val nextJs = """
+                (function() {
+                    const selectors = [
+                        '.ytp-next-button',
+                        'button[aria-label*="Next video" i]',
+                        '.player-controls-middle button[aria-label*="Next" i]',
+                        '[data-testid="next-episode"]',
+                        '[data-testid*="next-button" i]',
+                        '[aria-label*="Next episode" i]'
+                    ];
+                    for (let i = 0; i < selectors.length; i++) {
+                        const b = document.querySelector(selectors[i]);
+                        if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
+                            b.click();
+                            return 'CLICKED';
+                        }
+                    }
+                    const vs = Array.from(document.querySelectorAll('video'));
+                    const v = vs.find(x => !x.paused) || vs[0];
+                    if (v && isFinite(v.duration) && v.duration > 1) {
+                        v.currentTime = Math.max(0, v.duration - 0.1);
+                        return 'ENDED';
+                    }
+                    return 'NONE';
+                })();
+            """.trimIndent()
+            try {
+                wv.evaluateJavascript(nextJs, null)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun applyDesktopSettings(isDesktop: Boolean) {
+        val wv = webView ?: return
+        wv.settings.apply {
+            userAgentString = if (isDesktop) desktopUa else defaultMobileUa
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
+        }
+    }
+
+    fun switchMobileDesktopUrl(url: String, toDesktop: Boolean): String {
+        return try {
+            val uri = Uri.parse(url)
+            val h = uri.host?.lowercase() ?: return url
+            val newHost = if (toDesktop) {
+                when {
+                    h == "m.youtube.com" -> "www.youtube.com"
+                    h == "m.facebook.com" -> "www.facebook.com"
+                    h == "m.reddit.com" -> "www.reddit.com"
+                    h == "m.imdb.com" -> "www.imdb.com"
+                    h == "m.cricbuzz.com" -> "www.cricbuzz.com"
+                    h == "mobile.twitter.com" || h == "m.twitter.com" -> "x.com"
+                    h.endsWith(".m.wikipedia.org") -> h.replace(".m.wikipedia.org", ".wikipedia.org")
+                    else -> h
+                }
+            } else {
+                when {
+                    h == "www.youtube.com" -> "m.youtube.com"
+                    h == "www.facebook.com" -> "m.facebook.com"
+                    h == "www.reddit.com" -> "m.reddit.com"
+                    h == "www.imdb.com" -> "m.imdb.com"
+                    h == "www.cricbuzz.com" -> "m.cricbuzz.com"
+                    h != "www.wikipedia.org" && h.endsWith(".wikipedia.org") &&
+                        !h.endsWith(".m.wikipedia.org") && h.count { it == '.' } == 2 ->
+                        h.replace(".wikipedia.org", ".m.wikipedia.org")
+                    else -> h
+                }
+            }
+            if (newHost == h) url else uri.buildUpon().authority(newHost).build().toString()
+        } catch (_: Exception) {
+            url
+        }
+    }
+
+    fun getRootUrl(url: String): String {
+        return try {
+            val uri = Uri.parse(url)
+            "${uri.scheme}://${uri.host}/"
+        } catch (_: Exception) {
+            url
+        }
+    }
+
+    fun saveState() {
+        val ctx = appContext ?: return
+        val sb = StringBuilder().append(activeTab)
+        for (i in 0..2) {
+            val root = getRootUrl(tabUrls[i]).takeIf { tabUrls[i].isNotEmpty() } ?: ""
+            sb.append('|').append(root).append('#').append(tabNames[i]).append('#').append(desktopMode[i])
+        }
+        val key = sb.toString()
+        if (key == lastSavedStateKey) return
+        lastSavedStateKey = key
+
+        val prefs = ctx.getSharedPreferences("unkis_prefs_v2", Context.MODE_PRIVATE).edit()
+        prefs.putInt("active_tab", activeTab)
+        for (i in 0..2) {
+            prefs.putString("url_$i", getRootUrl(tabUrls[i]).takeIf { tabUrls[i].isNotEmpty() } ?: "")
+            prefs.putString("name_$i", tabNames[i])
+            prefs.putBoolean("desktop_$i", desktopMode[i])
+        }
+        prefs.apply()
+    }
+
+    private fun loadSavedState(ctx: Context) {
+        val prefs = ctx.getSharedPreferences("unkis_prefs_v2", Context.MODE_PRIVATE)
+        activeTab = prefs.getInt("active_tab", 0)
+        val sb = StringBuilder().append(activeTab)
+        for (i in 0..2) {
+            val savedUrl = prefs.getString("url_$i", null)
+            val savedName = prefs.getString("name_$i", null)
+            if (savedUrl != null) tabUrls[i] = savedUrl
+            if (savedName != null) tabNames[i] = savedName
+            desktopMode[i] = prefs.getBoolean("desktop_$i", false)
+            sb.append('|').append(tabUrls[i]).append('#').append(tabNames[i]).append('#').append(desktopMode[i])
+        }
+        lastSavedStateKey = sb.toString()
+    }
+
+    private fun startOrUpdateMediaService(
+        playing: Boolean,
+        title: String,
+        artist: String,
+        artworkUrl: String
+    ) {
+        val ctx = appContext ?: return
+        if (!playing && !MediaPlaybackService.isRunning) return
+
+        MediaPlaybackService.isCurrentlyPlaying = playing
+        val cleanTitle = title.replace(" - YouTube", "").trim().ifEmpty { "UNKIS Browser" }
+        val cleanArtist = artist.trim().ifEmpty { "UNKIS Browser" }
+        val intent = Intent(ctx, MediaPlaybackService::class.java).apply {
+            action = MediaPlaybackService.ACTION_UPDATE
+            putExtra("playing", playing)
+            putExtra("title", cleanTitle)
+            putExtra("artist", cleanArtist)
+            putExtra("artwork", artworkUrl.trim())
+        }
+        try {
+            if (MediaPlaybackService.isRunning) {
+                ctx.startService(intent)
+            } else {
+                ContextCompat.startForegroundService(ctx, intent)
+            }
+        } catch (_: Exception) {
+            try {
+                ctx.startService(intent)
+            } catch (_: Exception) {}
+        }
+    }
+
+    inner class MediaBridge {
+        @JavascriptInterface
+        fun onMediaState(playing: Boolean, title: String, artist: String, artworkUrl: String) {
+            mainHandler.post {
+                isVideoPlaying = playing
+                webView?.allowBackgroundPlay = playing || MediaPlaybackService.isRunning
+                host?.onMediaPlayingChanged(playing)
+                startOrUpdateMediaService(playing, title, artist, artworkUrl)
+            }
+        }
+    }
+
+    private fun isProtectedStreamUrl(fullUrl: String): Boolean {
+        return fullUrl.contains(".m3u8") ||
+            fullUrl.contains(".mpd") ||
+            fullUrl.contains(".m4s") ||
+            fullUrl.contains(".ts?") ||
+            fullUrl.endsWith(".ts") ||
+            fullUrl.contains("/license") ||
+            fullUrl.contains("/widevine") ||
+            fullUrl.contains("/drm/") ||
+            fullUrl.contains("/playback/")
+    }
+
+    private fun matchesDomainSet(rawHost: String, set: HashSet<String>): Boolean {
+        var h = rawHost
+        while (true) {
+            if (set.contains(h)) return true
+            val dot = h.indexOf('.')
+            if (dot < 0 || dot == h.length - 1) return false
+            h = h.substring(dot + 1)
+        }
+    }
+
+    private fun buildDesktopUa(mobileUa: String): String {
+        val chromeToken = Regex("Chrome/([\\d.]+)").find(mobileUa)?.value ?: "Chrome/145.0.0.0"
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) $chromeToken Safari/537.36"
+    }
+
+    private fun injectAdBlockerAndBackgroundPlay(view: WebView?, isDesktop: Boolean) {
+        val ctx = appContext ?: return
+        val dm = host?.getDisplayMetrics() ?: ctx.resources.displayMetrics
+        val density = if (dm.density > 0f) dm.density else 2.5f
+        val portCssW = (min(dm.widthPixels, dm.heightPixels) / density).coerceAtLeast(320f)
+        val landCssW = (max(dm.widthPixels, dm.heightPixels) / density).coerceAtLeast(640f)
+        val portScaleStr = String.format(Locale.US, "%.4f", (portCssW / 1280f).coerceIn(0.24f, 1.0f))
+        val landScaleStr = String.format(Locale.US, "%.4f", (landCssW / 1280f).coerceIn(0.40f, 1.0f))
+        val isLandNow = (host?.getOrientation() ?: ctx.resources.configuration.orientation) ==
+            Configuration.ORIENTATION_LANDSCAPE
+
+        val js = """
+            (function() {
+                const wantDesktop = $isDesktop;
+                const portScaleVal = '$portScaleStr';
+                const landScaleVal = '$landScaleStr';
+                window._unkisIsLandscape = $isLandNow;
+                window._unkisAppBg = ${!isAppInForeground};
+
+                if (wantDesktop) {
+                    const origSetAttr = window._unkisOrigSetAttr || Element.prototype.setAttribute;
+                    window._unkisOrigSetAttr = origSetAttr;
+
+                    const getTargetViewport = () => {
+                        const s = window._unkisIsLandscape ? landScaleVal : portScaleVal;
+                        return 'width=1280, initial-scale=' + s + ', minimum-scale=' + s + ', maximum-scale=4.0, user-scalable=yes';
+                    };
+
+                    const enforceDesktopViewport = () => {
+                        try {
+                            const target = getTargetViewport();
+                            const metas = document.querySelectorAll('meta[name="viewport"], meta[name="VIEWPORT"]');
+                            let primary = metas[0];
+                            if (!primary) {
+                                const hEl = document.head || document.documentElement;
+                                if (!hEl) return;
+                                primary = document.createElement('meta');
+                                origSetAttr.call(primary, 'name', 'viewport');
+                                origSetAttr.call(primary, 'content', target);
+                                hEl.insertBefore(primary, hEl.firstChild);
+                                return;
+                            }
+                            if (primary.getAttribute('content') !== target) {
+                                origSetAttr.call(primary, 'content', target);
+                            }
+                            for (let i = 1; i < metas.length; i++) {
+                                metas[i].remove();
+                            }
+                        } catch(e) {}
+                    };
+
+                    window._unkisEnforceViewport = enforceDesktopViewport;
+                    window._unkisUpdateDesktopScale = function(isLand) {
+                        window._unkisIsLandscape = Boolean(isLand);
+                        enforceDesktopViewport();
+                    };
+
+                    if (!window._unkisDesktopLocked) {
+                        window._unkisDesktopLocked = true;
+                        try {
+                            Element.prototype.setAttribute = function(name, value) {
+                                try {
+                                    if (this && this.tagName === 'META' && typeof name === 'string') {
+                                        const attr = name.toLowerCase();
+                                        const curName = (this.getAttribute('name') || '').toLowerCase();
+                                        if (attr === 'content' && curName === 'viewport') {
+                                            return origSetAttr.call(this, name, getTargetViewport());
+                                        }
+                                        if (attr === 'name' && String(value || '').toLowerCase() === 'viewport') {
+                                            const r = origSetAttr.call(this, name, value);
+                                            origSetAttr.call(this, 'content', getTargetViewport());
+                                            return r;
+                                        }
+                                    }
+                                } catch(e) {}
+                                return origSetAttr.apply(this, arguments);
+                            };
+                        } catch(e) {}
+
+                        try {
+                            const desc = Object.getOwnPropertyDescriptor(HTMLMetaElement.prototype, 'content');
+                            if (desc && desc.get && desc.set) {
+                                Object.defineProperty(HTMLMetaElement.prototype, 'content', {
+                                    configurable: true,
+                                    get: function() {
+                                        try {
+                                            if ((this.getAttribute('name') || '').toLowerCase() === 'viewport') {
+                                                return getTargetViewport();
+                                            }
+                                        } catch(e) {}
+                                        return desc.get.call(this);
+                                    },
+                                    set: function(val) {
+                                        try {
+                                            if ((this.getAttribute('name') || '').toLowerCase() === 'viewport') {
+                                                return desc.set.call(this, getTargetViewport());
+                                            }
+                                        } catch(e) {}
+                                        return desc.set.call(this, val);
+                                    }
+                                });
+                            }
+                        } catch(e) {}
+
+                        const attachHeadViewportGuard = () => {
+                            try {
+                                const head = document.head;
+                                if (!head || window._unkisHeadObs) return;
+                                window._unkisHeadObs = new MutationObserver(() => {
+                                    enforceDesktopViewport();
+                                });
+                                window._unkisHeadObs.observe(head, {
+                                    childList: true,
+                                    subtree: true,
+                                    attributes: true,
+                                    attributeFilter: ['content', 'name']
+                                });
+                            } catch(e) {}
+                        };
+                        attachHeadViewportGuard();
+                        document.addEventListener('DOMContentLoaded', () => {
+                            attachHeadViewportGuard();
+                            enforceDesktopViewport();
+                        }, { once: true });
+                    }
+                    enforceDesktopViewport();
+                }
+
+                if (window._unkisAdShieldV6) return;
+                window._unkisAdShieldV6 = true;
+                window._unkisLastMediaKey = '';
+                window._unkisHasActiveVideo = false;
+
+                const pageHost = (location.hostname || '').toLowerCase();
+                const isYouTube = pageHost.indexOf('youtube.com') !== -1;
+                const isHotstar = pageHost.indexOf('hotstar.com') !== -1 ||
+                    pageHost.indexOf('jiohotstar.com') !== -1 ||
+                    pageHost.indexOf('jiocinema.com') !== -1;
+
+                // 1. Background & Lockscreen Play
+                try {
+                    Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
+                    Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
+                    document.hasFocus = () => true;
+                    document.addEventListener('visibilitychange', e => e.stopImmediatePropagation(), true);
+                    window.addEventListener('blur', e => e.stopImmediatePropagation(), true);
+                } catch(e) {}
+
+                // 2. Block Ad/Popunder window.open popups safely
+                try {
+                    const popupBlockKeys = [
+                        'doubleclick', 'googlesyndication', 'popads', 'popcash', 'propellerads',
+                        'adsterra', 'exoclick', 'monetag', 'clickadu', 'admaven', 'hilltopads',
+                        'trafficjunky', 'juicyads', 'onclickads', 'onclkds', 'realsrv', 'exdynsrv',
+                        'magsrv', 'plugrush', 'tsyndicate', 'imasdk', '2mdn.net', 'innovid.com', 'fwmrm.net'
+                    ];
+                    const origOpen = window.open;
+                    window.open = function(url) {
+                        try {
+                            if (url) {
+                                const u = String(url).toLowerCase();
+                                for (let i = 0; i < popupBlockKeys.length; i++) {
+                                    if (u.indexOf(popupBlockKeys[i]) !== -1) return null;
+                                }
+                            }
+                        } catch(e) {}
+                        return origOpen.apply(this, arguments);
+                    };
+                } catch(e) {}
+
+                // 3. Safe Ad-Array Stripping (YouTube deep + Hotstar conservative)
+                const stripYouTubeAds = (obj) => {
+                    if (!obj || typeof obj !== 'object') return obj;
+                    if (Array.isArray(obj.adPlacements)) obj.adPlacements = [];
+                    if (Array.isArray(obj.playerAds)) obj.playerAds = [];
+                    if (Array.isArray(obj.adSlots)) obj.adSlots = [];
+                    if (obj.adBreakHeartbeatParams) delete obj.adBreakHeartbeatParams;
+                    if (obj.playerResponse && typeof obj.playerResponse === 'object') {
+                        stripYouTubeAds(obj.playerResponse);
+                    }
+                    return obj;
+                };
+
+                const stripHotstarAdArrays = (obj) => {
+                    if (!obj || typeof obj !== 'object') return obj;
+                    if (Array.isArray(obj.adPlacements)) obj.adPlacements = [];
+                    if (Array.isArray(obj.playerAds)) obj.playerAds = [];
+                    if (Array.isArray(obj.adSlots)) obj.adSlots = [];
+                    if (Array.isArray(obj.adBreaks)) obj.adBreaks = [];
+                    if (Array.isArray(obj.prerollAds)) obj.prerollAds = [];
+                    if (Array.isArray(obj.midrollAds)) obj.midrollAds = [];
+                    return obj;
+                };
+
+                if (isYouTube || isHotstar) {
+                    const cleaner = isYouTube ? stripYouTubeAds : stripHotstarAdArrays;
+                    if (isYouTube) {
+                        try {
+                            let _ytInitResp = stripYouTubeAds(window.ytInitialPlayerResponse);
+                            Object.defineProperty(window, 'ytInitialPlayerResponse', {
+                                configurable: true,
+                                get: () => _ytInitResp,
+                                set: (val) => { _ytInitResp = stripYouTubeAds(val); }
+                            });
+                        } catch(e) {}
+                    }
+                    try {
+                        const origParse = JSON.parse;
+                        JSON.parse = function(text, reviver) {
+                            return cleaner(origParse.call(this, text, reviver));
+                        };
+                    } catch(e) {}
+                    try {
+                        const origResJson = Response.prototype.json;
+                        Response.prototype.json = function() {
+                            return origResJson.call(this).then(data => cleaner(data));
+                        };
+                    } catch(e) {}
+                }
+
+                // 4. TrustedTypes-safe CSS Injection
+                const injectCss = () => {
+                    try {
+                        if (document.getElementById('unkis-ad-css')) return;
+                        const style = document.createElement('style');
+                        style.id = 'unkis-ad-css';
+                        style.textContent = `
+                            ytm-promoted-sparkles-web-renderer,
+                            ytm-promoted-video-renderer,
+                            ytm-in-feed-ad-layout-renderer,
+                            ytm-banner-promo-renderer,
+                            ytm-statement-banner-renderer,
+                            ytm-mealbar-promo-renderer,
+                            ytm-companion-ad-renderer,
+                            ytd-action-companion-ad-renderer,
+                            ytd-display-ad-renderer,
+                            ytd-banner-promo-renderer,
+                            ytd-promoted-sparkles-web-renderer,
+                            ytd-promoted-video-renderer,
+                            ytd-video-masthead-ad-v3-renderer,
+                            ytd-primetime-promo-renderer,
+                            ytd-ad-slot-renderer,
+                            ad-slot-renderer,
+                            #masthead-ad,
+                            #player-ads,
+                            .ytp-ad-module,
+                            .ytp-ad-overlay-container,
+                            .ad-showing .video-ads,
+                            [data-testid*="banner-ad"],
+                            [data-testid*="ad-companion"],
+                            [data-testid*="ad-container"],
+                            [data-testid*="display-ad"],
+                            [id*="ad-container"],
+                            ins.adsbygoogle,
+                            [id^="google_ads_"],
+                            iframe[src*="doubleclick"],
+                            iframe[src*="googlesyndication"],
+                            iframe[src*="imasdk"],
+                            iframe[src*="adsterra"],
+                            iframe[src*="exoclick"] {
+                                display: none !important;
+                                height: 0 !important;
+                                max-height: 0 !important;
+                                visibility: hidden !important;
+                            }
+                        `;
+                        (document.head || document.documentElement).appendChild(style);
+                    } catch(e) {}
+                };
+                injectCss();
+
+                // 5. Extract Title, Artist & Thumbnail (no seek bar polling)
+                const extractMediaMetadata = () => {
+                    let title = '';
+                    let artist = '';
+                    let artwork = '';
+                    try {
+                        const ms = navigator.mediaSession && navigator.mediaSession.metadata;
+                        if (ms) {
+                            if (ms.title) title = String(ms.title).trim();
+                            if (ms.artist) artist = String(ms.artist).trim();
+                            if (ms.artwork && ms.artwork.length) {
+                                let chosen = '';
+                                for (let i = 0; i < ms.artwork.length; i++) {
+                                    const item = ms.artwork[i];
+                                    if (!item || !item.src || item.src.indexOf('http') !== 0) continue;
+                                    const sz = (item.sizes || '').split('x')[0];
+                                    const w = parseInt(sz, 10) || 0;
+                                    chosen = item.src;
+                                    if (w >= 300 && w <= 800) break;
+                                }
+                                artwork = chosen;
+                            }
+                        }
+                    } catch(e) {}
+
+                    if (!title) title = (document.title || 'UNKIS Browser').replace(' - YouTube', '').trim();
+                    if (!artist && isYouTube) {
+                        try {
+                            const ch = document.querySelector('#owner #channel-name a, ytd-channel-name a, .slim-owner-channel-name');
+                            if (ch && ch.textContent) artist = ch.textContent.trim();
+                        } catch(e) {}
+                    }
+                    if (!artist) artist = 'UNKIS Browser';
+
+                    if (!artwork && isYouTube) {
+                        try {
+                            const m = location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/) ||
+                                location.pathname.match(/\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]{11})/);
+                            if (m && m[1]) {
+                                artwork = 'https://i.ytimg.com/vi/' + m[1] + '/mqdefault.jpg';
+                            }
+                        } catch(e) {}
+                    }
+                    if (!artwork && !isYouTube) {
+                        try {
+                            const og = document.querySelector('meta[property="og:image"]');
+                            const c = og && og.getAttribute('content');
+                            if (c && c.indexOf('http') === 0) artwork = c;
+                        } catch(e) {}
+                    }
+                    return { title, artist, artwork };
+                };
+
+                const hasAnyActiveVideo = () => {
+                    const vs = document.querySelectorAll('video');
+                    for (let i = 0; i < vs.length; i++) {
+                        const x = vs[i];
+                        if (!x.paused && !x.ended && (x.readyState >= 1 || x.currentTime > 0)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                const syncMediaState = (forcePlaying) => {
+                    try {
+                        if (!window.UnkisMedia) return;
+                        const active = (typeof forcePlaying === 'boolean') ? forcePlaying : hasAnyActiveVideo();
+                        window._unkisHasActiveVideo = active;
+                        const info = extractMediaMetadata();
+                        const key = (active ? '1|' : '0|') + info.title + '|' + info.artist + '|' + info.artwork;
+                        if (key === window._unkisLastMediaKey) return;
+                        window._unkisLastMediaKey = key;
+                        window.UnkisMedia.onMediaState(active, info.title, info.artist, info.artwork);
+                    } catch(e) {}
+                };
+
+                window._unkisPushMediaNow = () => {
+                    window._unkisLastMediaKey = '';
+                    syncMediaState();
+                };
+
+                const hookVideo = (v) => {
+                    try {
+                        if (!v || v._unkisHooked) return;
+                        v._unkisHooked = true;
+                        v.addEventListener('play', () => syncMediaState(true));
+                        v.addEventListener('playing', () => syncMediaState(true));
+                        v.addEventListener('pause', () => syncMediaState(hasAnyActiveVideo()));
+                        v.addEventListener('ended', () => syncMediaState(hasAnyActiveVideo()));
+                        if (!v.paused && !v.ended) syncMediaState(true);
+                    } catch(e) {}
+                };
+
+                // 6. Instant YouTube Ad Skip (25ms debounced MutationObserver)
+                const ytSkipSelectors = [
+                    '.ytp-ad-skip-button',
+                    '.ytp-ad-skip-button-modern',
+                    '.ytp-skip-ad-button',
+                    'button.ytp-skip-ad-button',
+                    '.ytp-ad-skip-button-slot button',
+                    '.videoAdUiSkipButton',
+                    '.ytp-ad-overlay-close-button',
+                    '[id^="skip-button"] button'
+                ];
+                let mutedByAdBlock = false;
+                let observedPlayer = null;
+                let adPassQueued = false;
+
+                const runYouTubeAdPass = () => {
+                    if (!isYouTube) return;
+                    try {
+                        const videos = document.querySelectorAll('video');
+                        let video = null;
+                        for (let i = 0; i < videos.length; i++) {
+                            if (!videos[i].paused) { video = videos[i]; break; }
+                        }
+                        if (!video && videos.length > 0) video = videos[0];
+
+                        const ad = document.querySelector('.ad-showing, .ad-interrupting');
+                        if (ad && video) {
+                            if (!video.muted) {
+                                video.muted = true;
+                                mutedByAdBlock = true;
+                            }
+                            if (video.playbackRate !== 16) video.playbackRate = 16;
+                            if (video.readyState >= 1 && isFinite(video.duration) &&
+                                video.duration > 0 && video.duration < 600) {
+                                video.currentTime = Math.max(0, video.duration - 0.1);
+                            }
+                        } else if (mutedByAdBlock && video) {
+                            video.muted = false;
+                            video.playbackRate = 1;
+                            mutedByAdBlock = false;
+                        }
+                        for (let i = 0; i < ytSkipSelectors.length; i++) {
+                            const btn = document.querySelector(ytSkipSelectors[i]);
+                            if (btn) btn.click();
+                        }
+                    } catch(e) {}
+                };
+
+                const attachPlayerObserver = () => {
+                    if (!isYouTube) return;
+                    try {
+                        const player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                        if (player && player !== observedPlayer) {
+                            if (window._unkisPlayerObs) window._unkisPlayerObs.disconnect();
+                            observedPlayer = player;
+                            window._unkisPlayerObs = new MutationObserver(() => {
+                                if (window._unkisAppBg && !window._unkisHasActiveVideo) return;
+                                if (adPassQueued) return;
+                                adPassQueued = true;
+                                setTimeout(() => {
+                                    adPassQueued = false;
+                                    runYouTubeAdPass();
+                                }, 25);
+                            });
+                            window._unkisPlayerObs.observe(player, {
+                                childList: true,
+                                subtree: true,
+                                attributes: true,
+                                attributeFilter: ['class']
+                            });
+                        }
+                    } catch(e) {}
+                };
+
+                // 7. Special Hotstar Ultra Ad Module
+                let hsInAd = false;
+                let hsAdMissCount = 0;
+                let hsSavedMuted = false;
+                let hsSavedRate = 1;
+                let hsAdVideo = null;
+                let hsBadge = null;
+                let hsPromoDismissed = false;
+                let hsFastTimer = null;
+
+                const updateHsBadge = (visible, label) => {
+                    try {
+                        if (!visible) {
+                            if (hsBadge) hsBadge.style.display = 'none';
+                            return;
+                        }
+                        if (!hsBadge) {
+                            hsBadge = document.createElement('div');
+                            hsBadge.id = 'unkis-hs-ad-badge';
+                            hsBadge.style.cssText = 'position:fixed;top:14px;right:14px;z-index:2147483647;background:rgba(13,13,15,0.88);color:#fff;font-family:sans-serif;font-size:12px;font-weight:600;padding:6px 11px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);pointer-events:none;';
+                            (document.body || document.documentElement).appendChild(hsBadge);
+                        }
+                        hsBadge.textContent = label;
+                        hsBadge.style.display = 'block';
+                    } catch(e) {}
+                };
+
+                const dismissHotstarPromo = () => {
+                    if (!isHotstar || hsPromoDismissed) return;
+                    try {
+                        const buttons = document.querySelectorAll('button, [role="button"]');
+                        for (let i = 0; i < buttons.length; i++) {
+                            const btn = buttons[i];
+                            const rect = btn.getBoundingClientRect();
+                            if (rect.width === 0 || rect.height === 0 || rect.top > 110) continue;
+                            const bar = (btn.parentElement && btn.parentElement.parentElement) ? btn.parentElement.parentElement : btn.parentElement;
+                            if (!bar) continue;
+                            const bRect = bar.getBoundingClientRect();
+                            if (bRect.height > 105 || bRect.top > 50) continue;
+                            const txt = (bar.innerText || '').toLowerCase();
+                            if (txt.indexOf('bonanza offer') === -1 &&
+                                txt.indexOf('days for ₹') === -1 &&
+                                txt.indexOf('days for rs') === -1) continue;
+                            if (bar.querySelector('input, video, nav')) continue;
+                            const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || '')).toLowerCase().trim();
+                            const isCloseBtn = label === 'x' || label === '×' ||
+                                label.indexOf('close') !== -1 || label.indexOf('dismiss') !== -1 ||
+                                (rect.left > window.innerWidth * 0.9 && rect.width <= 52 && rect.height <= 52 && (btn.innerText || '').trim().length <= 2);
+                            if (isCloseBtn) {
+                                hsPromoDismissed = true;
+                                btn.click();
+                                break;
+                            }
+                        }
+                    } catch(e) {}
+                };
+
+                const findPlayerContainer = (video) => {
+                    const vRect = video.getBoundingClientRect();
+                    let el = video.parentElement;
+                    let steps = 0;
+                    let best = video.parentElement || document.body;
+                    while (el && el !== document.body && steps < 6) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width >= vRect.width * 0.85 && r.height >= vRect.height * 0.85) {
+                            best = el;
+                            break;
+                        }
+                        el = el.parentElement;
+                        steps++;
+                    }
+                    return best || document.body;
+                };
+
+                const isNodeVisible = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const cs = window.getComputedStyle(el);
+                    return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05;
+                };
+
+                const detectAndClickHotstarSkip = (player) => {
+                    const attrBtns = player.querySelectorAll('[data-testid*="skip-ad" i], [aria-label*="skip ad" i], [class*="skip-ad" i], [class*="skipAd"]');
+                    for (let i = 0; i < attrBtns.length; i++) {
+                        if (isNodeVisible(attrBtns[i])) {
+                            attrBtns[i].click();
+                            return true;
+                        }
+                    }
+                    const btns = player.querySelectorAll('button, [role="button"]');
+                    for (let i = 0; i < btns.length; i++) {
+                        const b = btns[i];
+                        if (!isNodeVisible(b)) continue;
+                        const t = (b.innerText || '').trim();
+                        if (/^skip(\s+ad)?$/i.test(t)) {
+                            b.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                const detectHotstarAdBadge = (player, video) => {
+                    const adEls = player.querySelectorAll(
+                        '[data-testid*="ad-label" i], [data-testid*="ad-badge" i], [data-testid*="ad-timer" i], [data-testid*="ad-countdown" i], [class*="ad-badge" i], [class*="adBadge"], [class*="ad-countdown" i], [class*="adCountdown"], [class*="ad-label" i], [class*="adLabel"], [aria-label*="advertisement" i]'
+                    );
+                    for (let i = 0; i < adEls.length; i++) {
+                        if (isNodeVisible(adEls[i])) return true;
+                    }
+
+                    const vRect = video.getBoundingClientRect();
+                    const nodes = player.querySelectorAll('span, div, p, label');
+                    const cap = Math.min(nodes.length, 320);
+                    for (let i = 0; i < cap; i++) {
+                        const el = nodes[i];
+                        if (el.id === 'unkis-hs-ad-badge' || el.children.length > 1) continue;
+                        if (el.closest('[class*="subtitle" i], [class*="caption" i]')) continue;
+                        const raw = (el.textContent || '').trim();
+                        if (!raw || raw.length > 45) continue;
+                        if (!isNodeVisible(el)) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.height > 60) continue;
+
+                        if (/^Ad\s*[\·•\-:|–]\s*\d+/i.test(raw) ||
+                            /^Ad\s+\d+\s+of\s+\d+/i.test(raw) ||
+                            /^Advertisement$/i.test(raw) ||
+                            /^Your\s+(video|show|movie|stream)\s+will\s+(resume|start)\s+in/i.test(raw) ||
+                            /^Up next after ad/i.test(raw)) {
+                            return true;
+                        }
+                        if (/^Ad$/i.test(raw) || /^Sponsored$/i.test(raw)) {
+                            const inCorner = (r.top < vRect.top + vRect.height * 0.28) ||
+                                (r.left < vRect.left + vRect.width * 0.28) ||
+                                (r.right > vRect.right - vRect.width * 0.28);
+                            if (inCorner) return true;
+                        }
+                    }
+                    return false;
+                };
+
+                const runHotstarAdPass = () => {
+                    if (!isHotstar) return;
+                    if (window._unkisAppBg && !window._unkisHasActiveVideo) {
+                        if (hsFastTimer) {
+                            clearInterval(hsFastTimer);
+                            hsFastTimer = null;
+                        }
+                        return;
+                    }
+                    dismissHotstarPromo();
+                    try {
+                        const videos = document.querySelectorAll('video');
+                        let video = null;
+                        for (let i = 0; i < videos.length; i++) {
+                            if (!videos[i].paused && !videos[i].ended) { video = videos[i]; break; }
+                        }
+                        if (!video && videos.length > 0) video = videos[0];
+
+                        if (video && !hsFastTimer) {
+                            hsFastTimer = setInterval(runHotstarAdPass, 450);
+                        } else if (!video && hsFastTimer) {
+                            clearInterval(hsFastTimer);
+                            hsFastTimer = null;
+                        }
+
+                        if (!video) {
+                            if (hsInAd) {
+                                hsInAd = false;
+                                hsAdMissCount = 0;
+                                updateHsBadge(false, '');
+                            }
+                            return;
+                        }
+
+                        const player = findPlayerContainer(video);
+                        const skipped = detectAndClickHotstarSkip(player);
+                        const isAd = skipped || detectHotstarAdBadge(player, video);
+
+                        if (isAd) {
+                            hsAdMissCount = 0;
+                            if (!hsInAd) {
+                                hsInAd = true;
+                                hsSavedMuted = Boolean(video.muted);
+                                hsSavedRate = (video.playbackRate > 0 && video.playbackRate <= 4) ? video.playbackRate : 1;
+                            }
+                            hsAdVideo = video;
+                            if (!video.muted) video.muted = true;
+                            const isLive = !isFinite(video.duration) || video.duration <= 0;
+                            if (!isLive) {
+                                try {
+                                    if (video.playbackRate !== 16) video.playbackRate = 16;
+                                } catch(e) {}
+                                if (video.readyState >= 1 && video.duration <= 95 &&
+                                    video.currentTime < video.duration - 0.35) {
+                                    try {
+                                        video.currentTime = Math.max(0, video.duration - 0.15);
+                                    } catch(e) {}
+                                }
+                                updateHsBadge(true, 'Ad Muted • Skipping');
+                            } else {
+                                updateHsBadge(true, 'Ad Muted (Live)');
+                            }
+                        } else if (hsInAd) {
+                            hsAdMissCount++;
+                            if (hsAdMissCount >= 2) {
+                                hsInAd = false;
+                                hsAdMissCount = 0;
+                                try {
+                                    if (hsAdVideo) {
+                                        hsAdVideo.muted = hsSavedMuted;
+                                        hsAdVideo.playbackRate = hsSavedRate;
+                                    }
+                                    if (video && video !== hsAdVideo) {
+                                        video.muted = hsSavedMuted;
+                                        video.playbackRate = hsSavedRate;
+                                    }
+                                } catch(e) {}
+                                hsAdVideo = null;
+                                updateHsBadge(false, '');
+                            }
+                        }
+                    } catch(e) {}
+                };
+
+                const tick = () => {
+                    // Battery saver: completely skip DOM polling when in background with nothing playing
+                    if (window._unkisAppBg && !window._unkisHasActiveVideo) {
+                        return;
+                    }
+                    injectCss();
+                    if (wantDesktop && window._unkisEnforceViewport) window._unkisEnforceViewport();
+                    try {
+                        const videos = document.querySelectorAll('video');
+                        for (let i = 0; i < videos.length; i++) hookVideo(videos[i]);
+                        syncMediaState();
+                    } catch(e) {}
+                    if (isYouTube) {
+                        attachPlayerObserver();
+                        runYouTubeAdPass();
+                    } else if (isHotstar) {
+                        runHotstarAdPass();
+                    }
+                };
+                window._unkisTickNow = tick;
+                tick();
+                setInterval(tick, isYouTube ? 800 : 1500);
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
+    }
+}
+
+// Foreground Media Service: Edge-style stay-alive when playing, clean instant stop when idle
 class MediaPlaybackService : Service() {
 
     companion object {
         const val CHANNEL_ID = "unkis_media_channel"
+        const val NOTIFICATION_ID = 101
         const val ACTION_PLAY_PAUSE = "com.ishu.unkisbrowser.PLAY_PAUSE"
         const val ACTION_PREV = "com.ishu.unkisbrowser.PREV"
         const val ACTION_NEXT = "com.ishu.unkisbrowser.NEXT"
         const val ACTION_UPDATE = "com.ishu.unkisbrowser.UPDATE"
         const val ACTION_STOP = "com.ishu.unkisbrowser.STOP"
+        const val ACTION_IDLE_CANCEL = "com.ishu.unkisbrowser.IDLE_CANCEL"
+        const val ACTION_IDLE_SCHEDULE = "com.ishu.unkisbrowser.IDLE_SCHEDULE"
         const val ACTION_CUSTOM_STOP = "com.ishu.unkisbrowser.CUSTOM_STOP"
+        private const val IDLE_STOP_DELAY_MS = 5 * 60 * 1000L // 5 min paused in background => auto-cleanup
 
         @Volatile
         var isRunning = false
-        var onTogglePlayPause: (() -> Unit)? = null
-        var onSkipPrevious: (() -> Unit)? = null
-        var onSkipNext: (() -> Unit)? = null
-        var onStopPlayback: (() -> Unit)? = null
+
+        @Volatile
+        var isCurrentlyPlaying = false
+
+        fun stopFromApp(context: Context) {
+            if (!isRunning) {
+                isCurrentlyPlaying = false
+                return
+            }
+            isCurrentlyPlaying = false
+            val intent = Intent(context, MediaPlaybackService::class.java).apply {
+                action = ACTION_STOP
+                putExtra("from_app_close", true)
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {}
+        }
+
+        fun cancelIdleStop(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MediaPlaybackService::class.java).apply {
+                action = ACTION_IDLE_CANCEL
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {}
+        }
+
+        fun scheduleIdleStop(context: Context) {
+            if (!isRunning || isCurrentlyPlaying) return
+            val intent = Intent(context, MediaPlaybackService::class.java).apply {
+                action = ACTION_IDLE_SCHEDULE
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {}
+        }
     }
 
     private lateinit var mediaSession: MediaSession
@@ -79,9 +1431,16 @@ class MediaPlaybackService : Service() {
     private var smallLogoBitmap: Bitmap? = null
     private var smallLogoIcon: Icon? = null
 
+    private val idleStopRunnable = Runnable {
+        if (!isPlaying && !UnkisEngine.isAppInForeground) {
+            stopAndClear(notifyWebView = true, allowDestroyDetached = true)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        UnkisEngine.init(applicationContext)
         createChannel()
 
         smallLogoBitmap = buildSmallLogoBitmap()
@@ -95,32 +1454,42 @@ class MediaPlaybackService : Service() {
         mediaSession = MediaSession(this, "UNKISMediaSession").apply {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
+                    mainHandler.removeCallbacks(idleStopRunnable)
                     isPlaying = true
+                    isCurrentlyPlaying = true
+                    UnkisEngine.setPlayingFlag(true)
                     updateMediaSessionAndNotification()
-                    onTogglePlayPause?.invoke()
+                    UnkisEngine.togglePlayPause()
                 }
 
                 override fun onPause() {
                     isPlaying = false
+                    isCurrentlyPlaying = false
+                    UnkisEngine.setPlayingFlag(false)
                     updateMediaSessionAndNotification()
-                    onTogglePlayPause?.invoke()
+                    UnkisEngine.togglePlayPause()
+                    if (!UnkisEngine.isAppInForeground) {
+                        scheduleIdleTimer()
+                    }
                 }
 
                 override fun onSkipToPrevious() {
-                    onSkipPrevious?.invoke()
+                    mainHandler.removeCallbacks(idleStopRunnable)
+                    UnkisEngine.skipPrevious()
                 }
 
                 override fun onSkipToNext() {
-                    onSkipNext?.invoke()
+                    mainHandler.removeCallbacks(idleStopRunnable)
+                    UnkisEngine.skipNext()
                 }
 
                 override fun onStop() {
-                    stopAndClear(notifyWebView = true)
+                    stopAndClear(notifyWebView = true, allowDestroyDetached = true)
                 }
 
                 override fun onCustomAction(action: String, extras: Bundle?) {
                     if (action == ACTION_CUSTOM_STOP) {
-                        stopAndClear(notifyWebView = true)
+                        stopAndClear(notifyWebView = true, allowDestroyDetached = true)
                     }
                 }
             })
@@ -131,16 +1500,40 @@ class MediaPlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         isRunning = true
         when (intent?.action) {
+            ACTION_IDLE_CANCEL -> {
+                mainHandler.removeCallbacks(idleStopRunnable)
+            }
+            ACTION_IDLE_SCHEDULE -> {
+                if (!isPlaying && !UnkisEngine.isAppInForeground) {
+                    scheduleIdleTimer()
+                }
+            }
             ACTION_PLAY_PAUSE -> {
                 isPlaying = !isPlaying
+                isCurrentlyPlaying = isPlaying
+                if (isPlaying) {
+                    mainHandler.removeCallbacks(idleStopRunnable)
+                    UnkisEngine.setPlayingFlag(true)
+                } else {
+                    UnkisEngine.setPlayingFlag(false)
+                    if (!UnkisEngine.isAppInForeground) {
+                        scheduleIdleTimer()
+                    }
+                }
                 updateMediaSessionAndNotification()
-                onTogglePlayPause?.invoke()
+                UnkisEngine.togglePlayPause()
             }
-            ACTION_PREV -> onSkipPrevious?.invoke()
-            ACTION_NEXT -> onSkipNext?.invoke()
+            ACTION_PREV -> {
+                mainHandler.removeCallbacks(idleStopRunnable)
+                UnkisEngine.skipPrevious()
+            }
+            ACTION_NEXT -> {
+                mainHandler.removeCallbacks(idleStopRunnable)
+                UnkisEngine.skipNext()
+            }
             ACTION_STOP -> {
-                val fromDestroy = intent.getBooleanExtra("from_destroy", false)
-                stopAndClear(notifyWebView = !fromDestroy)
+                val fromAppClose = intent.getBooleanExtra("from_app_close", false)
+                stopAndClear(notifyWebView = !fromAppClose, allowDestroyDetached = true)
                 return START_NOT_STICKY
             }
             else -> {
@@ -159,6 +1552,13 @@ class MediaPlaybackService : Service() {
                 currentTitle = newTitle
                 currentArtist = newArtist
                 isPlaying = newPlaying
+                isCurrentlyPlaying = newPlaying
+
+                if (newPlaying) {
+                    mainHandler.removeCallbacks(idleStopRunnable)
+                } else if (!UnkisEngine.isAppInForeground) {
+                    scheduleIdleTimer()
+                }
 
                 if (newArtworkUrl != requestedArtworkUrl) {
                     requestedArtworkUrl = newArtworkUrl
@@ -174,16 +1574,32 @@ class MediaPlaybackService : Service() {
                 updateMediaSessionAndNotification()
             }
         }
-        return START_STICKY
+        return if (isPlaying) START_STICKY else START_NOT_STICKY
     }
 
-    private fun stopAndClear(notifyWebView: Boolean) {
+    // Swiping the app from Recents keeps it alive ONLY while media is actively playing
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (isPlaying || isCurrentlyPlaying || UnkisEngine.isVideoPlaying) {
+            return
+        }
+        stopAndClear(notifyWebView = false, allowDestroyDetached = !UnkisEngine.hasHost)
+    }
+
+    private fun scheduleIdleTimer() {
+        mainHandler.removeCallbacks(idleStopRunnable)
+        mainHandler.postDelayed(idleStopRunnable, IDLE_STOP_DELAY_MS)
+    }
+
+    private fun stopAndClear(notifyWebView: Boolean, allowDestroyDetached: Boolean) {
+        mainHandler.removeCallbacks(idleStopRunnable)
         if (notifyWebView) {
-            onStopPlayback?.invoke()
+            UnkisEngine.onStoppedByService()
         }
         isRunning = false
         hasStartedForeground = false
         isPlaying = false
+        isCurrentlyPlaying = false
         requestedArtworkUrl = ""
         cachedArtworkUrl = ""
         currentArtwork = null
@@ -201,6 +1617,14 @@ class MediaPlaybackService : Service() {
         } else {
             @Suppress("DEPRECATION")
             stopForeground(true)
+        }
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.cancel(NOTIFICATION_ID)
+        } catch (_: Exception) {}
+
+        if (allowDestroyDetached && !UnkisEngine.hasHost) {
+            UnkisEngine.destroyWebView()
         }
         stopSelf()
     }
@@ -435,6 +1859,7 @@ class MediaPlaybackService : Service() {
             b.setContentTitle(currentTitle)
                 .setContentText(currentArtist)
                 .setContentIntent(openPending)
+                .setDeleteIntent(stopPending)
                 .setColor(Color.parseColor("#0D0D0F"))
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setCategory(Notification.CATEGORY_TRANSPORT)
@@ -457,18 +1882,18 @@ class MediaPlaybackService : Service() {
         try {
             val n = buildNotification(true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(101, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
             } else {
-                startForeground(101, n)
+                startForeground(NOTIFICATION_ID, n)
             }
             hasStartedForeground = true
         } catch (_: Exception) {
             try {
                 val fallback = buildNotification(false)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(101, fallback, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                    startForeground(NOTIFICATION_ID, fallback, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
                 } else {
-                    startForeground(101, fallback)
+                    startForeground(NOTIFICATION_ID, fallback)
                 }
                 hasStartedForeground = true
             } catch (_: Exception) {}
@@ -492,7 +1917,9 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(idleStopRunnable)
         isRunning = false
+        isCurrentlyPlaying = false
         hasStartedForeground = false
         currentArtwork = null
         cachedArtworkUrl = ""
@@ -509,14 +1936,21 @@ class MediaPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 }
 
-// Custom WebView that keeps playing audio in background & lockscreen
+// Custom WebView: stays visible for background audio ONLY while media plays; saves power when idle
 class BackgroundWebView(context: Context) : WebView(context) {
+    @Volatile
+    var allowBackgroundPlay = false
+
     override fun onWindowVisibilityChanged(visibility: Int) {
-        super.onWindowVisibilityChanged(View.VISIBLE)
+        if (allowBackgroundPlay) {
+            super.onWindowVisibilityChanged(View.VISIBLE)
+        } else {
+            super.onWindowVisibilityChanged(visibility)
+        }
     }
 }
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), UnkisEngine.HostCallback {
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var webView: BackgroundWebView
@@ -530,24 +1964,13 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isZoomedToFill = false
-    private var isVideoPlaying = false
     private var isAppInForeground = false
-
-    private var defaultMobileUa = ""
-    private var desktopUa = ""
-    private var lastSavedStateKey = ""
     private var lastOrientation = Configuration.ORIENTATION_PORTRAIT
     private var needsResizeDispatch = false
 
     private val tabCards = ArrayList<LinearLayout>(3)
     private val tabLabels = ArrayList<TextView>(3)
     private val tabTitles = ArrayList<TextView>(3)
-
-    // Clean Start: No default YouTube
-    private val tabUrls = arrayOf("", "", "")
-    private val tabNames = arrayOf("Empty Tab", "Empty Tab", "Empty Tab")
-    private val desktopMode = booleanArrayOf(false, false, false)
-    private var activeTab = 0
 
     // Tab Switcher Gesture Variables (exact card hit-test + Reset hard-lock + thumb-arc guard)
     private val handler = Handler(Looper.getMainLooper())
@@ -581,7 +2004,7 @@ class MainActivity : AppCompatActivity() {
 
     private val layoutResetRunnable = Runnable {
         resetLayoutAndInsets()
-        if (needsResizeDispatch && customView == null && webView.visibility == View.VISIBLE) {
+        if (needsResizeDispatch && customView == null && ::webView.isInitialized && webView.visibility == View.VISIBLE) {
             needsResizeDispatch = false
             try {
                 webView.evaluateJavascript("window.dispatchEvent(new Event('resize'));", null)
@@ -590,67 +2013,8 @@ class MainActivity : AppCompatActivity() {
     }
     private val layoutResetLateRunnable = Runnable { resetLayoutAndInsets() }
 
-    private val emptyBytes = ByteArray(0)
-    private val emptyJsonBytes = "{}".toByteArray(Charsets.UTF_8)
-
-    private val fastAllowHosts = hashSetOf(
-        "ytimg.com", "gstatic.com", "fonts.googleapis.com",
-        "fonts.gstatic.com", "accounts.google.com", "lh3.googleusercontent.com"
-    )
-
-    private val adHosts = hashSetOf(
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-        "adservice.google.com", "pagead2.googlesyndication.com", "ads.youtube.com",
-        "tpc.googlesyndication.com", "ade.googlesyndication.com", "fundingchoicesmessages.google.com",
-        "googleads.g.doubleclick.net", "securepubads.g.doubleclick.net", "pubads.g.doubleclick.net",
-        "static.doubleclick.net", "cm.g.doubleclick.net", "stats.g.doubleclick.net",
-        "ad.doubleclick.net", "fls.doubleclick.net", "imasdk.googleapis.com",
-        "2mdn.net", "s0.2mdn.net", "s1.2mdn.net", "innovid.com", "fwmrm.net",
-        "app-measurement.com", "adobedtm.com", "assets.adobedtm.com", "segment.io",
-        "api.segment.io", "adnxs.com", "advertising.com", "taboola.com", "outbrain.com",
-        "mgid.com", "scorecardresearch.com", "zedo.com", "popads.net", "popcash.net",
-        "propellerads.com", "exoclick.com", "exosrv.com", "adsterra.com",
-        "highperformanceformat.com", "profitabledisplaynetwork.com", "topcreativeformat.com",
-        "juicyads.com", "trafficjunky.net", "hilltopads.net", "admaven.com", "clickadu.com",
-        "monetag.com", "richads.com", "revcontent.com", "criteo.com", "criteo.net",
-        "pubmatic.com", "rubiconproject.com", "openx.net", "casalemedia.com", "indexww.com",
-        "adsafeprotected.com", "moatads.com", "amazon-adsystem.com", "aax.amazon-adsystem.com",
-        "media.net", "bidswitch.net", "smartadserver.com", "yieldmo.com", "sharethrough.com",
-        "33across.com", "unityads.unity3d.com", "applovin.com", "vungle.com", "chartboost.com",
-        "inmobi.com", "ironsrc.com", "supersonicads.com", "tapjoy.com", "adcolony.com",
-        "facebook.net", "connect.facebook.net", "an.facebook.com", "ads-twitter.com",
-        "analytics.google.com", "google-analytics.com", "googletagmanager.com",
-        "analytics.tiktok.com", "ads.tiktok.com", "bat.bing.com", "hotjar.com",
-        "mixpanel.com", "appsflyer.com", "adjust.com", "branch.io", "quantserve.com",
-        "omtrdc.net", "sc.omtrdc.net", "demdex.net", "everesttech.net", "adroll.com",
-        "teads.tv", "spotxchange.com", "triplelift.com", "gumgum.com", "sovrn.com",
-        "lijit.com", "shareaholic.com", "addthis.com", "clarity.ms", "onesignal.com",
-        "pushwoosh.com", "onclickads.net", "onclkds.com", "syndication.realsrv.com",
-        "realsrv.com", "syndication.exdynsrv.com", "exdynsrv.com", "a.magsrv.com",
-        "magsrv.com", "creative.xlivrdr.com", "plugrush.com", "trafficfactory.biz",
-        "tsyndicate.com", "ad-delivery.net", "adform.net", "serving-sys.com",
-        "flashtalking.com", "doubleverify.com", "adsrvr.org", "rlcdn.com", "agkn.com",
-        "bluekai.com", "krxd.net", "exelator.com", "mathtag.com", "turn.com", "simpli.fi",
-        "stackadapt.com", "zemanta.com", "nativo.com", "dianomi.com", "colombiaonline.com",
-        "clmbtech.com", "adgebra.co.in", "timesinternet.in"
-    )
-
-    private val adUrlKeywords = arrayOf(
-        "/pagead/", "/api/stats/ads", "/ptracking", "/get_midroll_info",
-        "/youtubei/v1/player/ad_break", "adformat=", "&oad=", "ad_type=",
-        "doubleclick", "googlesyndication", "googleadservices", "/ads?",
-        "/adserver/", "/adclick", "popunder", "banner_ad", "/vast", "/vmap",
-        "/ima3", "imasdk", "/ad_break", "/ad-break", "/addecision", "ad_decision",
-        "ad_pod", "/ssai/beacon", "/adbeacon", "ad_tracking", "adtrack"
-    )
-
-    private val jsonAdKeywords = arrayOf(
-        "/api/", "ad_break", "ad-break", "addecision", "ad_decision", "midroll", "ad_pod"
-    )
-
     private fun dp(value: Float): Float = value * resources.displayMetrics.density
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -686,8 +2050,6 @@ class MainActivity : AppCompatActivity() {
         @Suppress("DEPRECATION")
         window.navigationBarColor = Color.parseColor("#0D0D0F")
 
-        loadSavedState()
-
         scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 if (customView != null) {
@@ -702,101 +2064,6 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        MediaPlaybackService.onTogglePlayPause = {
-            runOnUiThread {
-                if (::webView.isInitialized) {
-                    webView.evaluateJavascript(
-                        "(function(){ const vs = Array.from(document.querySelectorAll('video')); const v = vs.find(x => !x.paused) || vs.find(x => x.readyState >= 1) || vs[0]; if(v){ if(v.paused) v.play(); else v.pause(); } })();",
-                        null
-                    )
-                }
-            }
-        }
-
-        MediaPlaybackService.onSkipPrevious = {
-            runOnUiThread {
-                if (::webView.isInitialized && webView.visibility == View.VISIBLE) {
-                    val prevJs = """
-                        (function() {
-                            const vs = Array.from(document.querySelectorAll('video'));
-                            const v = vs.find(x => !x.paused) || vs[0];
-                            if (v && v.currentTime > 4) {
-                                v.currentTime = 0;
-                                return 'RESTART';
-                            }
-                            const selectors = [
-                                '.ytp-prev-button',
-                                'button[aria-label*="Previous video" i]',
-                                '.player-controls-middle button[aria-label*="Previous" i]',
-                                '[data-testid*="prev" i]'
-                            ];
-                            for (let i = 0; i < selectors.length; i++) {
-                                const b = document.querySelector(selectors[i]);
-                                if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
-                                    b.click();
-                                    return 'CLICKED';
-                                }
-                            }
-                            return 'BACK';
-                        })();
-                    """.trimIndent()
-                    webView.evaluateJavascript(prevJs) { raw ->
-                        val res = raw?.trim()?.removeSurrounding("\"") ?: ""
-                        if (res == "BACK" && webView.canGoBack()) {
-                            webView.goBack()
-                        }
-                    }
-                }
-            }
-        }
-
-        MediaPlaybackService.onSkipNext = {
-            runOnUiThread {
-                if (::webView.isInitialized && webView.visibility == View.VISIBLE) {
-                    val nextJs = """
-                        (function() {
-                            const selectors = [
-                                '.ytp-next-button',
-                                'button[aria-label*="Next video" i]',
-                                '.player-controls-middle button[aria-label*="Next" i]',
-                                '[data-testid="next-episode"]',
-                                '[data-testid*="next-button" i]',
-                                '[aria-label*="Next episode" i]'
-                            ];
-                            for (let i = 0; i < selectors.length; i++) {
-                                const b = document.querySelector(selectors[i]);
-                                if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
-                                    b.click();
-                                    return 'CLICKED';
-                                }
-                            }
-                            const vs = Array.from(document.querySelectorAll('video'));
-                            const v = vs.find(x => !x.paused) || vs[0];
-                            if (v && isFinite(v.duration) && v.duration > 1) {
-                                v.currentTime = Math.max(0, v.duration - 0.1);
-                                return 'ENDED';
-                            }
-                            return 'NONE';
-                        })();
-                    """.trimIndent()
-                    webView.evaluateJavascript(nextJs, null)
-                }
-            }
-        }
-
-        MediaPlaybackService.onStopPlayback = {
-            runOnUiThread {
-                isVideoPlaying = false
-                updateKeepScreenOn()
-                if (::webView.isInitialized) {
-                    webView.evaluateJavascript(
-                        "(function(){ document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch(e){} }); window._unkisLastMediaKey = ''; })();",
-                        null
-                    )
-                }
-            }
-        }
-
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0D0D0F"))
         }
@@ -806,7 +2073,12 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
-        setupWebView()
+        val resumedLive = UnkisEngine.attachHost(this, this)
+        webView = UnkisEngine.webView!!
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.translationX = 0f
+        webView.translationY = 0f
+
         setupUrlScreen()
         setupTabOverlay()
 
@@ -842,11 +2114,62 @@ class MainActivity : AppCompatActivity() {
 
         setupWindowInsets()
         updateSystemBars(customView != null)
-        openTab(activeTab, freshStart = true)
+
+        if (resumedLive) {
+            urlScreen.visibility = View.GONE
+            webView.visibility = View.VISIBLE
+            updateKeepScreenOn()
+        } else {
+            openTab(UnkisEngine.activeTab, freshStart = true)
+        }
     }
 
+    // HostCallback overrides
+    override fun onMediaPlayingChanged(playing: Boolean) {
+        updateKeepScreenOn()
+    }
+
+    override fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?) {
+        if (customView != null) {
+            callback?.onCustomViewHidden()
+            return
+        }
+        longPressRunnable?.let { handler.removeCallbacks(it) }
+        cancelTwoFingerHold()
+        if (isOverlayOpen) {
+            isOverlayOpen = false
+            setOverlayGestureExclusion(false, 0f)
+            tabOverlay.visibility = View.GONE
+        }
+        customView = view
+        customViewCallback = callback
+        isZoomedToFill = false
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        fullscreenContainer.visibility = View.VISIBLE
+        webView.visibility = View.GONE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        updateSystemBars(true)
+        updateKeepScreenOn()
+        ViewCompat.requestApplyInsets(rootLayout)
+    }
+
+    override fun onHideFullscreen() {
+        hideFullscreen()
+    }
+
+    override fun getOrientation(): Int = resources.configuration.orientation
+
+    override fun getDisplayMetrics(): android.util.DisplayMetrics = resources.displayMetrics
+
     private fun updateKeepScreenOn() {
-        val keepOn = isAppInForeground && isVideoPlaying
+        val keepOn = isAppInForeground && UnkisEngine.isVideoPlaying
         if (keepOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -914,14 +2237,14 @@ class MainActivity : AppCompatActivity() {
         try {
             window.decorView.setPadding(0, 0, 0, 0)
             findViewById<View>(android.R.id.content)?.setPadding(0, 0, 0, 0)
-            if (customView == null) {
+            if (customView == null && ::webView.isInitialized) {
                 webView.translationX = 0f
                 webView.translationY = 0f
                 webView.scrollTo(0, webView.scrollY)
             }
             ViewCompat.requestApplyInsets(rootLayout)
             rootLayout.requestLayout()
-            webView.requestLayout()
+            if (::webView.isInitialized) webView.requestLayout()
         } catch (_: Exception) {}
     }
 
@@ -931,107 +2254,6 @@ class MainActivity : AppCompatActivity() {
         resetLayoutAndInsets()
         handler.postDelayed(layoutResetRunnable, 200L)
         handler.postDelayed(layoutResetLateRunnable, 450L)
-    }
-
-    private fun isProtectedStreamUrl(fullUrl: String): Boolean {
-        return fullUrl.contains(".m3u8") ||
-            fullUrl.contains(".mpd") ||
-            fullUrl.contains(".m4s") ||
-            fullUrl.contains(".ts?") ||
-            fullUrl.endsWith(".ts") ||
-            fullUrl.contains("/license") ||
-            fullUrl.contains("/widevine") ||
-            fullUrl.contains("/drm/") ||
-            fullUrl.contains("/playback/")
-    }
-
-    private fun matchesDomainSet(rawHost: String, set: HashSet<String>): Boolean {
-        var host = rawHost
-        while (true) {
-            if (set.contains(host)) return true
-            val dot = host.indexOf('.')
-            if (dot < 0 || dot == host.length - 1) return false
-            host = host.substring(dot + 1)
-        }
-    }
-
-    private fun buildDesktopUa(mobileUa: String): String {
-        val chromeToken = Regex("Chrome/([\\d.]+)").find(mobileUa)?.value ?: "Chrome/145.0.0.0"
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) $chromeToken Safari/537.36"
-    }
-
-    private fun switchMobileDesktopUrl(url: String, toDesktop: Boolean): String {
-        return try {
-            val uri = Uri.parse(url)
-            val host = uri.host?.lowercase() ?: return url
-            val newHost = if (toDesktop) {
-                when {
-                    host == "m.youtube.com" -> "www.youtube.com"
-                    host == "m.facebook.com" -> "www.facebook.com"
-                    host == "m.reddit.com" -> "www.reddit.com"
-                    host == "m.imdb.com" -> "www.imdb.com"
-                    host == "m.cricbuzz.com" -> "www.cricbuzz.com"
-                    host == "mobile.twitter.com" || host == "m.twitter.com" -> "x.com"
-                    host.endsWith(".m.wikipedia.org") -> host.replace(".m.wikipedia.org", ".wikipedia.org")
-                    else -> host
-                }
-            } else {
-                when {
-                    host == "www.youtube.com" -> "m.youtube.com"
-                    host == "www.facebook.com" -> "m.facebook.com"
-                    host == "www.reddit.com" -> "m.reddit.com"
-                    host == "www.imdb.com" -> "m.imdb.com"
-                    host == "www.cricbuzz.com" -> "m.cricbuzz.com"
-                    host != "www.wikipedia.org" && host.endsWith(".wikipedia.org") &&
-                        !host.endsWith(".m.wikipedia.org") && host.count { it == '.' } == 2 ->
-                        host.replace(".wikipedia.org", ".m.wikipedia.org")
-                    else -> host
-                }
-            }
-            if (newHost == host) url else uri.buildUpon().authority(newHost).build().toString()
-        } catch (_: Exception) {
-            url
-        }
-    }
-
-    private fun stopMediaServiceQuietly() {
-        if (!MediaPlaybackService.isRunning) return
-        val stopIntent = Intent(this, MediaPlaybackService::class.java).apply {
-            action = MediaPlaybackService.ACTION_STOP
-            putExtra("from_destroy", true)
-        }
-        try {
-            startService(stopIntent)
-        } catch (_: Exception) {}
-    }
-
-    private fun startOrUpdateMediaService(
-        playing: Boolean,
-        title: String,
-        artist: String,
-        artworkUrl: String
-    ) {
-        if (!playing && !MediaPlaybackService.isRunning) return
-        val cleanTitle = title.replace(" - YouTube", "").trim().ifEmpty { "UNKIS Browser" }
-        val cleanArtist = artist.trim().ifEmpty { "UNKIS Browser" }
-        val intent = Intent(this, MediaPlaybackService::class.java).apply {
-            action = MediaPlaybackService.ACTION_UPDATE
-            putExtra("playing", playing)
-            putExtra("title", cleanTitle)
-            putExtra("artist", cleanArtist)
-            putExtra("artwork", artworkUrl.trim())
-        }
-        try {
-            if (MediaPlaybackService.isRunning) {
-                startService(intent)
-            } else {
-                ContextCompat.startForegroundService(this, intent)
-            }
-        } catch (_: Exception) {
-            try {
-                startService(intent)
-            } catch (_: Exception) {}
-        }
     }
 
     private fun setFullscreenZoom(fill: Boolean) {
@@ -1050,21 +2272,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyDesktopSettings(isDesktop: Boolean) {
-        webView.settings.apply {
-            userAgentString = if (isDesktop) desktopUa else defaultMobileUa
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            setSupportZoom(true)
-            builtInZoomControls = true
-            displayZoomControls = false
-        }
-    }
-
     private fun toggleDesktopMode() {
-        val newMode = !desktopMode[activeTab]
-        desktopMode[activeTab] = newMode
-        saveState()
+        val active = UnkisEngine.activeTab
+        val newMode = !UnkisEngine.desktopMode[active]
+        UnkisEngine.desktopMode[active] = newMode
+        UnkisEngine.saveState()
         vibrateDouble()
         Toast.makeText(
             this,
@@ -1072,27 +2284,16 @@ class MainActivity : AppCompatActivity() {
             Toast.LENGTH_SHORT
         ).show()
 
-        applyDesktopSettings(newMode)
+        UnkisEngine.applyDesktopSettings(newMode)
         if (webView.visibility == View.VISIBLE) {
-            var currentUrl = webView.url ?: tabUrls[activeTab]
+            var currentUrl = webView.url ?: UnkisEngine.tabUrls[active]
             if (currentUrl.isNotEmpty() && currentUrl != "about:blank") {
-                currentUrl = switchMobileDesktopUrl(currentUrl, newMode)
-                tabUrls[activeTab] = currentUrl
-                saveState()
+                currentUrl = UnkisEngine.switchMobileDesktopUrl(currentUrl, newMode)
+                UnkisEngine.tabUrls[active] = currentUrl
+                UnkisEngine.saveState()
                 webView.setInitialScale(0)
                 webView.scrollTo(0, 0)
                 webView.loadUrl(currentUrl)
-            }
-        }
-    }
-
-    inner class MediaBridge {
-        @JavascriptInterface
-        fun onMediaState(playing: Boolean, title: String, artist: String, artworkUrl: String) {
-            runOnUiThread {
-                isVideoPlaying = playing
-                updateKeepScreenOn()
-                startOrUpdateMediaService(playing, title, artist, artworkUrl)
             }
         }
     }
@@ -1119,7 +2320,7 @@ class MainActivity : AppCompatActivity() {
         val orientationChanged = newConfig.orientation != lastOrientation
         lastOrientation = newConfig.orientation
         updateSystemBars(customView != null)
-        if (orientationChanged && desktopMode[activeTab] && webView.visibility == View.VISIBLE) {
+        if (orientationChanged && UnkisEngine.desktopMode[UnkisEngine.activeTab] && webView.visibility == View.VISIBLE) {
             val isLand = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
             webView.evaluateJavascript(
                 "window._unkisUpdateDesktopScale && window._unkisUpdateDesktopScale($isLand);",
@@ -1135,22 +2336,25 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isAppInForeground = true
+        UnkisEngine.setAppInForeground(true)
+        MediaPlaybackService.cancelIdleStop(applicationContext)
         updateKeepScreenOn()
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (webView.visibility == View.VISIBLE) {
-            webView.evaluateJavascript(
-                "if (window._unkisPushMediaNow) window._unkisPushMediaNow();",
-                null
-            )
+        if (::webView.isInitialized && webView.visibility == View.VISIBLE) {
+            UnkisEngine.pushMediaStateNow()
         }
     }
 
     override fun onPause() {
         isAppInForeground = false
+        UnkisEngine.setAppInForeground(false)
         updateKeepScreenOn()
+        if (!MediaPlaybackService.isCurrentlyPlaying && !UnkisEngine.isVideoPlaying) {
+            MediaPlaybackService.scheduleIdleStop(applicationContext)
+        }
         try {
             CookieManager.getInstance().flush()
         } catch (_: Exception) {}
@@ -1159,192 +2363,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (::webView.isInitialized && customView == null && !isVideoPlaying &&
+        if (::webView.isInitialized && customView == null && !UnkisEngine.isVideoPlaying &&
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         ) {
             try {
                 webView.clearCache(false)
             } catch (_: Exception) {}
-        }
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        webView = BackgroundWebView(this).apply {
-            setBackgroundColor(Color.parseColor("#0D0D0F"))
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            addJavascriptInterface(MediaBridge(), "UnkisMedia")
-
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-
-            defaultMobileUa = settings.userAgentString
-                .replace("; wv", "")
-                .replace(Regex("\\s+Version/[\\d.]+"), "")
-            desktopUa = buildDesktopUa(defaultMobileUa)
-
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                mediaPlaybackRequiresUserGesture = false
-                cacheMode = WebSettings.LOAD_DEFAULT
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                setSupportZoom(true)
-                builtInZoomControls = true
-                displayZoomControls = false
-                setSupportMultipleWindows(false)
-                setNeedInitialFocus(false)
-                @Suppress("DEPRECATION")
-                setGeolocationEnabled(false)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !am.isLowRamDevice) {
-                    offscreenPreRaster = true
-                }
-                userAgentString = defaultMobileUa
-            }
-
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): Boolean {
-                    val uri = request?.url ?: return false
-                    val scheme = uri.scheme?.lowercase() ?: return false
-                    if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob" || scheme == "data") {
-                        return false
-                    }
-                    if (scheme == "intent") {
-                        try {
-                            val parsed = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
-                            val fallback = parsed.getStringExtra("browser_fallback_url")
-                            if (fallback != null && (fallback.startsWith("https://") || fallback.startsWith("http://"))) {
-                                view?.loadUrl(fallback)
-                            }
-                        } catch (_: Exception) {}
-                    }
-                    return true
-                }
-
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): WebResourceResponse? {
-                    val uri = request?.url ?: return null
-                    val scheme = uri.scheme?.lowercase() ?: return null
-                    if (scheme != "http" && scheme != "https") return null
-                    val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
-
-                    if (matchesDomainSet(host, fastAllowHosts)) return null
-
-                    if (matchesDomainSet(host, adHosts)) {
-                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
-                    }
-
-                    if (!request.isForMainFrame) {
-                        val fullUrl = uri.toString().lowercase()
-                        if (isProtectedStreamUrl(fullUrl)) return null
-                        for (kw in adUrlKeywords) {
-                            if (fullUrl.contains(kw)) {
-                                val wantsJson = jsonAdKeywords.any { fullUrl.contains(it) }
-                                return if (wantsJson) {
-                                    WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(emptyJsonBytes))
-                                } else {
-                                    WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
-                                }
-                            }
-                        }
-                    }
-                    return null
-                }
-
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    super.onPageStarted(view, url, favicon)
-                    injectAdBlockerAndBackgroundPlay(view, desktopMode[activeTab])
-                }
-
-                override fun onPageCommitVisible(view: WebView?, url: String?) {
-                    super.onPageCommitVisible(view, url)
-                    injectAdBlockerAndBackgroundPlay(view, desktopMode[activeTab])
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    injectAdBlockerAndBackgroundPlay(view, desktopMode[activeTab])
-                    if (webView.visibility == View.VISIBLE && url != null && url != "about:blank" && url == view?.url) {
-                        tabUrls[activeTab] = url
-                        val hostName = Uri.parse(url).host?.removePrefix("m.")?.removePrefix("www.")
-                            ?.substringBefore(".")?.replaceFirstChar { it.uppercase() } ?: "Web"
-                        if (tabNames[activeTab] == "Empty Tab" || tabNames[activeTab] == "Loading...") {
-                            tabNames[activeTab] = hostName
-                        }
-                        saveState()
-                    }
-                }
-            }
-
-            webChromeClient = object : WebChromeClient() {
-                override fun onPermissionRequest(request: PermissionRequest?) {
-                    request ?: return
-                    val protectedMedia = request.resources.filter {
-                        it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
-                    }.toTypedArray()
-                    if (protectedMedia.isNotEmpty()) {
-                        runOnUiThread { request.grant(protectedMedia) }
-                    } else {
-                        request.deny()
-                    }
-                }
-
-                override fun onReceivedTitle(view: WebView?, title: String?) {
-                    super.onReceivedTitle(view, title)
-                    if (webView.visibility != View.VISIBLE) return
-                    val curUrl = view?.url ?: return
-                    if (curUrl == "about:blank" || !curUrl.startsWith("http")) return
-                    if (!title.isNullOrBlank() && !title.startsWith("http")) {
-                        val clean = title.replace(" - YouTube", "").trim()
-                        if (clean.isNotEmpty()) {
-                            tabNames[activeTab] = clean.take(18)
-                        }
-                    }
-                }
-
-                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                    if (customView != null) {
-                        callback?.onCustomViewHidden()
-                        return
-                    }
-                    longPressRunnable?.let { handler.removeCallbacks(it) }
-                    cancelTwoFingerHold()
-                    if (isOverlayOpen) {
-                        isOverlayOpen = false
-                        setOverlayGestureExclusion(false, 0f)
-                        tabOverlay.visibility = View.GONE
-                    }
-                    customView = view
-                    customViewCallback = callback
-                    isZoomedToFill = false
-                    fullscreenContainer.removeAllViews()
-                    fullscreenContainer.addView(
-                        view,
-                        FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                    )
-                    fullscreenContainer.visibility = View.VISIBLE
-                    webView.visibility = View.GONE
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    updateSystemBars(true)
-                    updateKeepScreenOn()
-                    ViewCompat.requestApplyInsets(rootLayout)
-                }
-
-                override fun onHideCustomView() {
-                    hideFullscreen()
-                }
-            }
         }
     }
 
@@ -1364,677 +2388,6 @@ class MainActivity : AppCompatActivity() {
         updateKeepScreenOn()
         needsResizeDispatch = true
         scheduleLayoutReset()
-    }
-
-    private fun injectAdBlockerAndBackgroundPlay(view: WebView?, isDesktop: Boolean) {
-        val dm = resources.displayMetrics
-        val density = if (dm.density > 0f) dm.density else 2.5f
-        val portCssW = (min(dm.widthPixels, dm.heightPixels) / density).coerceAtLeast(320f)
-        val landCssW = (max(dm.widthPixels, dm.heightPixels) / density).coerceAtLeast(640f)
-        val portScaleStr = String.format(Locale.US, "%.4f", (portCssW / 1280f).coerceIn(0.24f, 1.0f))
-        val landScaleStr = String.format(Locale.US, "%.4f", (landCssW / 1280f).coerceIn(0.40f, 1.0f))
-        val isLandNow = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-
-        val js = """
-            (function() {
-                const wantDesktop = $isDesktop;
-                const portScaleVal = '$portScaleStr';
-                const landScaleVal = '$landScaleStr';
-                window._unkisIsLandscape = $isLandNow;
-
-                if (wantDesktop) {
-                    const origSetAttr = window._unkisOrigSetAttr || Element.prototype.setAttribute;
-                    window._unkisOrigSetAttr = origSetAttr;
-
-                    const getTargetViewport = () => {
-                        const s = window._unkisIsLandscape ? landScaleVal : portScaleVal;
-                        return 'width=1280, initial-scale=' + s + ', minimum-scale=' + s + ', maximum-scale=4.0, user-scalable=yes';
-                    };
-
-                    const enforceDesktopViewport = () => {
-                        try {
-                            const target = getTargetViewport();
-                            const metas = document.querySelectorAll('meta[name="viewport"], meta[name="VIEWPORT"]');
-                            let primary = metas[0];
-                            if (!primary) {
-                                const host = document.head || document.documentElement;
-                                if (!host) return;
-                                primary = document.createElement('meta');
-                                origSetAttr.call(primary, 'name', 'viewport');
-                                origSetAttr.call(primary, 'content', target);
-                                host.insertBefore(primary, host.firstChild);
-                                return;
-                            }
-                            if (primary.getAttribute('content') !== target) {
-                                origSetAttr.call(primary, 'content', target);
-                            }
-                            for (let i = 1; i < metas.length; i++) {
-                                metas[i].remove();
-                            }
-                        } catch(e) {}
-                    };
-
-                    window._unkisEnforceViewport = enforceDesktopViewport;
-                    window._unkisUpdateDesktopScale = function(isLand) {
-                        window._unkisIsLandscape = Boolean(isLand);
-                        enforceDesktopViewport();
-                    };
-
-                    if (!window._unkisDesktopLocked) {
-                        window._unkisDesktopLocked = true;
-                        try {
-                            Element.prototype.setAttribute = function(name, value) {
-                                try {
-                                    if (this && this.tagName === 'META' && typeof name === 'string') {
-                                        const attr = name.toLowerCase();
-                                        const curName = (this.getAttribute('name') || '').toLowerCase();
-                                        if (attr === 'content' && curName === 'viewport') {
-                                            return origSetAttr.call(this, name, getTargetViewport());
-                                        }
-                                        if (attr === 'name' && String(value || '').toLowerCase() === 'viewport') {
-                                            const r = origSetAttr.call(this, name, value);
-                                            origSetAttr.call(this, 'content', getTargetViewport());
-                                            return r;
-                                        }
-                                    }
-                                } catch(e) {}
-                                return origSetAttr.apply(this, arguments);
-                            };
-                        } catch(e) {}
-
-                        try {
-                            const desc = Object.getOwnPropertyDescriptor(HTMLMetaElement.prototype, 'content');
-                            if (desc && desc.get && desc.set) {
-                                Object.defineProperty(HTMLMetaElement.prototype, 'content', {
-                                    configurable: true,
-                                    get: function() {
-                                        try {
-                                            if ((this.getAttribute('name') || '').toLowerCase() === 'viewport') {
-                                                return getTargetViewport();
-                                            }
-                                        } catch(e) {}
-                                        return desc.get.call(this);
-                                    },
-                                    set: function(val) {
-                                        try {
-                                            if ((this.getAttribute('name') || '').toLowerCase() === 'viewport') {
-                                                return desc.set.call(this, getTargetViewport());
-                                            }
-                                        } catch(e) {}
-                                        return desc.set.call(this, val);
-                                    }
-                                });
-                            }
-                        } catch(e) {}
-
-                        const attachHeadViewportGuard = () => {
-                            try {
-                                const head = document.head;
-                                if (!head || window._unkisHeadObs) return;
-                                window._unkisHeadObs = new MutationObserver(() => {
-                                    enforceDesktopViewport();
-                                });
-                                window._unkisHeadObs.observe(head, {
-                                    childList: true,
-                                    subtree: true,
-                                    attributes: true,
-                                    attributeFilter: ['content', 'name']
-                                });
-                            } catch(e) {}
-                        };
-                        attachHeadViewportGuard();
-                        document.addEventListener('DOMContentLoaded', () => {
-                            attachHeadViewportGuard();
-                            enforceDesktopViewport();
-                        }, { once: true });
-                    }
-                    enforceDesktopViewport();
-                }
-
-                if (window._unkisAdShieldV5) return;
-                window._unkisAdShieldV5 = true;
-                window._unkisLastMediaKey = '';
-
-                const host = (location.hostname || '').toLowerCase();
-                const isYouTube = host.indexOf('youtube.com') !== -1;
-                const isHotstar = host.indexOf('hotstar.com') !== -1 ||
-                    host.indexOf('jiohotstar.com') !== -1 ||
-                    host.indexOf('jiocinema.com') !== -1;
-
-                // 1. Background & Lockscreen Play
-                try {
-                    Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
-                    Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
-                    document.hasFocus = () => true;
-                    document.addEventListener('visibilitychange', e => e.stopImmediatePropagation(), true);
-                    window.addEventListener('blur', e => e.stopImmediatePropagation(), true);
-                } catch(e) {}
-
-                // 2. Block Ad/Popunder window.open popups safely
-                try {
-                    const popupBlockKeys = [
-                        'doubleclick', 'googlesyndication', 'popads', 'popcash', 'propellerads',
-                        'adsterra', 'exoclick', 'monetag', 'clickadu', 'admaven', 'hilltopads',
-                        'trafficjunky', 'juicyads', 'onclickads', 'onclkds', 'realsrv', 'exdynsrv',
-                        'magsrv', 'plugrush', 'tsyndicate', 'imasdk', '2mdn.net', 'innovid.com', 'fwmrm.net'
-                    ];
-                    const origOpen = window.open;
-                    window.open = function(url) {
-                        try {
-                            if (url) {
-                                const u = String(url).toLowerCase();
-                                for (let i = 0; i < popupBlockKeys.length; i++) {
-                                    if (u.indexOf(popupBlockKeys[i]) !== -1) return null;
-                                }
-                            }
-                        } catch(e) {}
-                        return origOpen.apply(this, arguments);
-                    };
-                } catch(e) {}
-
-                // 3. Safe Ad-Array Stripping (YouTube deep + Hotstar conservative)
-                const stripYouTubeAds = (obj) => {
-                    if (!obj || typeof obj !== 'object') return obj;
-                    if (Array.isArray(obj.adPlacements)) obj.adPlacements = [];
-                    if (Array.isArray(obj.playerAds)) obj.playerAds = [];
-                    if (Array.isArray(obj.adSlots)) obj.adSlots = [];
-                    if (obj.adBreakHeartbeatParams) delete obj.adBreakHeartbeatParams;
-                    if (obj.playerResponse && typeof obj.playerResponse === 'object') {
-                        stripYouTubeAds(obj.playerResponse);
-                    }
-                    return obj;
-                };
-
-                const stripHotstarAdArrays = (obj) => {
-                    if (!obj || typeof obj !== 'object') return obj;
-                    if (Array.isArray(obj.adPlacements)) obj.adPlacements = [];
-                    if (Array.isArray(obj.playerAds)) obj.playerAds = [];
-                    if (Array.isArray(obj.adSlots)) obj.adSlots = [];
-                    if (Array.isArray(obj.adBreaks)) obj.adBreaks = [];
-                    if (Array.isArray(obj.prerollAds)) obj.prerollAds = [];
-                    if (Array.isArray(obj.midrollAds)) obj.midrollAds = [];
-                    return obj;
-                };
-
-                if (isYouTube || isHotstar) {
-                    const cleaner = isYouTube ? stripYouTubeAds : stripHotstarAdArrays;
-                    if (isYouTube) {
-                        try {
-                            let _ytInitResp = stripYouTubeAds(window.ytInitialPlayerResponse);
-                            Object.defineProperty(window, 'ytInitialPlayerResponse', {
-                                configurable: true,
-                                get: () => _ytInitResp,
-                                set: (val) => { _ytInitResp = stripYouTubeAds(val); }
-                            });
-                        } catch(e) {}
-                    }
-                    try {
-                        const origParse = JSON.parse;
-                        JSON.parse = function(text, reviver) {
-                            return cleaner(origParse.call(this, text, reviver));
-                        };
-                    } catch(e) {}
-                    try {
-                        const origResJson = Response.prototype.json;
-                        Response.prototype.json = function() {
-                            return origResJson.call(this).then(data => cleaner(data));
-                        };
-                    } catch(e) {}
-                }
-
-                // 4. TrustedTypes-safe CSS Injection
-                const injectCss = () => {
-                    try {
-                        if (document.getElementById('unkis-ad-css')) return;
-                        const style = document.createElement('style');
-                        style.id = 'unkis-ad-css';
-                        style.textContent = `
-                            ytm-promoted-sparkles-web-renderer,
-                            ytm-promoted-video-renderer,
-                            ytm-in-feed-ad-layout-renderer,
-                            ytm-banner-promo-renderer,
-                            ytm-statement-banner-renderer,
-                            ytm-mealbar-promo-renderer,
-                            ytm-companion-ad-renderer,
-                            ytd-action-companion-ad-renderer,
-                            ytd-display-ad-renderer,
-                            ytd-banner-promo-renderer,
-                            ytd-promoted-sparkles-web-renderer,
-                            ytd-promoted-video-renderer,
-                            ytd-video-masthead-ad-v3-renderer,
-                            ytd-primetime-promo-renderer,
-                            ytd-ad-slot-renderer,
-                            ad-slot-renderer,
-                            #masthead-ad,
-                            #player-ads,
-                            .ytp-ad-module,
-                            .ytp-ad-overlay-container,
-                            .ad-showing .video-ads,
-                            [data-testid*="banner-ad"],
-                            [data-testid*="ad-companion"],
-                            [data-testid*="ad-container"],
-                            [data-testid*="display-ad"],
-                            [id*="ad-container"],
-                            ins.adsbygoogle,
-                            [id^="google_ads_"],
-                            iframe[src*="doubleclick"],
-                            iframe[src*="googlesyndication"],
-                            iframe[src*="imasdk"],
-                            iframe[src*="adsterra"],
-                            iframe[src*="exoclick"] {
-                                display: none !important;
-                                height: 0 !important;
-                                max-height: 0 !important;
-                                visibility: hidden !important;
-                            }
-                        `;
-                        (document.head || document.documentElement).appendChild(style);
-                    } catch(e) {}
-                };
-                injectCss();
-
-                // 5. Extract Title, Artist & Thumbnail (no seek bar polling)
-                const extractMediaMetadata = () => {
-                    let title = '';
-                    let artist = '';
-                    let artwork = '';
-                    try {
-                        const ms = navigator.mediaSession && navigator.mediaSession.metadata;
-                        if (ms) {
-                            if (ms.title) title = String(ms.title).trim();
-                            if (ms.artist) artist = String(ms.artist).trim();
-                            if (ms.artwork && ms.artwork.length) {
-                                let chosen = '';
-                                for (let i = 0; i < ms.artwork.length; i++) {
-                                    const item = ms.artwork[i];
-                                    if (!item || !item.src || item.src.indexOf('http') !== 0) continue;
-                                    const sz = (item.sizes || '').split('x')[0];
-                                    const w = parseInt(sz, 10) || 0;
-                                    chosen = item.src;
-                                    if (w >= 300 && w <= 800) break;
-                                }
-                                artwork = chosen;
-                            }
-                        }
-                    } catch(e) {}
-
-                    if (!title) title = (document.title || 'UNKIS Browser').replace(' - YouTube', '').trim();
-                    if (!artist && isYouTube) {
-                        try {
-                            const ch = document.querySelector('#owner #channel-name a, ytd-channel-name a, .slim-owner-channel-name');
-                            if (ch && ch.textContent) artist = ch.textContent.trim();
-                        } catch(e) {}
-                    }
-                    if (!artist) artist = 'UNKIS Browser';
-
-                    if (!artwork && isYouTube) {
-                        try {
-                            const m = location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/) ||
-                                location.pathname.match(/\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]{11})/);
-                            if (m && m[1]) {
-                                artwork = 'https://i.ytimg.com/vi/' + m[1] + '/mqdefault.jpg';
-                            }
-                        } catch(e) {}
-                    }
-                    if (!artwork && !isYouTube) {
-                        try {
-                            const og = document.querySelector('meta[property="og:image"]');
-                            const c = og && og.getAttribute('content');
-                            if (c && c.indexOf('http') === 0) artwork = c;
-                        } catch(e) {}
-                    }
-                    return { title, artist, artwork };
-                };
-
-                const syncMediaState = (forcePlaying) => {
-                    try {
-                        if (!window.UnkisMedia) return;
-                        const vs = document.querySelectorAll('video');
-                        let active = false;
-                        for (let i = 0; i < vs.length; i++) {
-                            const x = vs[i];
-                            if (!x.paused && !x.ended && (x.readyState >= 1 || x.currentTime > 0)) {
-                                active = true;
-                                break;
-                            }
-                        }
-                        const isPlaying = (typeof forcePlaying === 'boolean') ? forcePlaying : active;
-                        const info = extractMediaMetadata();
-                        const key = (isPlaying ? '1|' : '0|') + info.title + '|' + info.artist + '|' + info.artwork;
-                        if (key === window._unkisLastMediaKey) return;
-                        window._unkisLastMediaKey = key;
-                        window.UnkisMedia.onMediaState(isPlaying, info.title, info.artist, info.artwork);
-                    } catch(e) {}
-                };
-
-                window._unkisPushMediaNow = () => {
-                    window._unkisLastMediaKey = '';
-                    syncMediaState();
-                };
-
-                const hookVideo = (v) => {
-                    try {
-                        if (!v || v._unkisHooked) return;
-                        v._unkisHooked = true;
-                        v.addEventListener('play', () => syncMediaState(true));
-                        v.addEventListener('playing', () => syncMediaState(true));
-                        v.addEventListener('pause', () => syncMediaState(false));
-                        v.addEventListener('ended', () => syncMediaState(false));
-                        if (!v.paused && !v.ended) syncMediaState(true);
-                    } catch(e) {}
-                };
-
-                // 6. Instant YouTube Ad Skip (25ms debounced MutationObserver)
-                const ytSkipSelectors = [
-                    '.ytp-ad-skip-button',
-                    '.ytp-ad-skip-button-modern',
-                    '.ytp-skip-ad-button',
-                    'button.ytp-skip-ad-button',
-                    '.ytp-ad-skip-button-slot button',
-                    '.videoAdUiSkipButton',
-                    '.ytp-ad-overlay-close-button',
-                    '[id^="skip-button"] button'
-                ];
-                let mutedByAdBlock = false;
-                let observedPlayer = null;
-                let adPassQueued = false;
-
-                const runYouTubeAdPass = () => {
-                    if (!isYouTube) return;
-                    try {
-                        const videos = document.querySelectorAll('video');
-                        let video = null;
-                        for (let i = 0; i < videos.length; i++) {
-                            if (!videos[i].paused) { video = videos[i]; break; }
-                        }
-                        if (!video && videos.length > 0) video = videos[0];
-
-                        const ad = document.querySelector('.ad-showing, .ad-interrupting');
-                        if (ad && video) {
-                            if (!video.muted) {
-                                video.muted = true;
-                                mutedByAdBlock = true;
-                            }
-                            if (video.playbackRate !== 16) video.playbackRate = 16;
-                            if (video.readyState >= 1 && isFinite(video.duration) &&
-                                video.duration > 0 && video.duration < 600) {
-                                video.currentTime = Math.max(0, video.duration - 0.1);
-                            }
-                        } else if (mutedByAdBlock && video) {
-                            video.muted = false;
-                            video.playbackRate = 1;
-                            mutedByAdBlock = false;
-                        }
-                        for (let i = 0; i < ytSkipSelectors.length; i++) {
-                            const btn = document.querySelector(ytSkipSelectors[i]);
-                            if (btn) btn.click();
-                        }
-                    } catch(e) {}
-                };
-
-                const attachPlayerObserver = () => {
-                    if (!isYouTube) return;
-                    try {
-                        const player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
-                        if (player && player !== observedPlayer) {
-                            if (window._unkisPlayerObs) window._unkisPlayerObs.disconnect();
-                            observedPlayer = player;
-                            window._unkisPlayerObs = new MutationObserver(() => {
-                                if (adPassQueued) return;
-                                adPassQueued = true;
-                                setTimeout(() => {
-                                    adPassQueued = false;
-                                    runYouTubeAdPass();
-                                }, 25);
-                            });
-                            window._unkisPlayerObs.observe(player, {
-                                childList: true,
-                                subtree: true,
-                                attributes: true,
-                                attributeFilter: ['class']
-                            });
-                        }
-                    } catch(e) {}
-                };
-
-                // 7. Special Hotstar Ultra Ad Module
-                let hsInAd = false;
-                let hsAdMissCount = 0;
-                let hsSavedMuted = false;
-                let hsSavedRate = 1;
-                let hsAdVideo = null;
-                let hsBadge = null;
-                let hsPromoDismissed = false;
-                let hsFastTimer = null;
-
-                const updateHsBadge = (visible, label) => {
-                    try {
-                        if (!visible) {
-                            if (hsBadge) hsBadge.style.display = 'none';
-                            return;
-                        }
-                        if (!hsBadge) {
-                            hsBadge = document.createElement('div');
-                            hsBadge.id = 'unkis-hs-ad-badge';
-                            hsBadge.style.cssText = 'position:fixed;top:14px;right:14px;z-index:2147483647;background:rgba(13,13,15,0.88);color:#fff;font-family:sans-serif;font-size:12px;font-weight:600;padding:6px 11px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);pointer-events:none;';
-                            (document.body || document.documentElement).appendChild(hsBadge);
-                        }
-                        hsBadge.textContent = label;
-                        hsBadge.style.display = 'block';
-                    } catch(e) {}
-                };
-
-                const dismissHotstarPromo = () => {
-                    if (!isHotstar || hsPromoDismissed) return;
-                    try {
-                        const buttons = document.querySelectorAll('button, [role="button"]');
-                        for (let i = 0; i < buttons.length; i++) {
-                            const btn = buttons[i];
-                            const rect = btn.getBoundingClientRect();
-                            if (rect.width === 0 || rect.height === 0 || rect.top > 110) continue;
-                            const bar = (btn.parentElement && btn.parentElement.parentElement) ? btn.parentElement.parentElement : btn.parentElement;
-                            if (!bar) continue;
-                            const bRect = bar.getBoundingClientRect();
-                            if (bRect.height > 105 || bRect.top > 50) continue;
-                            const txt = (bar.innerText || '').toLowerCase();
-                            if (txt.indexOf('bonanza offer') === -1 &&
-                                txt.indexOf('days for ₹') === -1 &&
-                                txt.indexOf('days for rs') === -1) continue;
-                            if (bar.querySelector('input, video, nav')) continue;
-                            const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || '')).toLowerCase().trim();
-                            const isCloseBtn = label === 'x' || label === '×' ||
-                                label.indexOf('close') !== -1 || label.indexOf('dismiss') !== -1 ||
-                                (rect.left > window.innerWidth * 0.9 && rect.width <= 52 && rect.height <= 52 && (btn.innerText || '').trim().length <= 2);
-                            if (isCloseBtn) {
-                                hsPromoDismissed = true;
-                                btn.click();
-                                break;
-                            }
-                        }
-                    } catch(e) {}
-                };
-
-                const findPlayerContainer = (video) => {
-                    const vRect = video.getBoundingClientRect();
-                    let el = video.parentElement;
-                    let steps = 0;
-                    let best = video.parentElement || document.body;
-                    while (el && el !== document.body && steps < 6) {
-                        const r = el.getBoundingClientRect();
-                        if (r.width >= vRect.width * 0.85 && r.height >= vRect.height * 0.85) {
-                            best = el;
-                            break;
-                        }
-                        el = el.parentElement;
-                        steps++;
-                    }
-                    return best || document.body;
-                };
-
-                const isNodeVisible = (el) => {
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    if (r.width <= 0 || r.height <= 0) return false;
-                    const cs = window.getComputedStyle(el);
-                    return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05;
-                };
-
-                const detectAndClickHotstarSkip = (player) => {
-                    const attrBtns = player.querySelectorAll('[data-testid*="skip-ad" i], [aria-label*="skip ad" i], [class*="skip-ad" i], [class*="skipAd"]');
-                    for (let i = 0; i < attrBtns.length; i++) {
-                        if (isNodeVisible(attrBtns[i])) {
-                            attrBtns[i].click();
-                            return true;
-                        }
-                    }
-                    const btns = player.querySelectorAll('button, [role="button"]');
-                    for (let i = 0; i < btns.length; i++) {
-                        const b = btns[i];
-                        if (!isNodeVisible(b)) continue;
-                        const t = (b.innerText || '').trim();
-                        if (/^skip(\s+ad)?$/i.test(t)) {
-                            b.click();
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-
-                const detectHotstarAdBadge = (player, video) => {
-                    const adEls = player.querySelectorAll(
-                        '[data-testid*="ad-label" i], [data-testid*="ad-badge" i], [data-testid*="ad-timer" i], [data-testid*="ad-countdown" i], [class*="ad-badge" i], [class*="adBadge"], [class*="ad-countdown" i], [class*="adCountdown"], [class*="ad-label" i], [class*="adLabel"], [aria-label*="advertisement" i]'
-                    );
-                    for (let i = 0; i < adEls.length; i++) {
-                        if (isNodeVisible(adEls[i])) return true;
-                    }
-
-                    const vRect = video.getBoundingClientRect();
-                    const nodes = player.querySelectorAll('span, div, p, label');
-                    const cap = Math.min(nodes.length, 320);
-                    for (let i = 0; i < cap; i++) {
-                        const el = nodes[i];
-                        if (el.id === 'unkis-hs-ad-badge' || el.children.length > 1) continue;
-                        if (el.closest('[class*="subtitle" i], [class*="caption" i]')) continue;
-                        const raw = (el.textContent || '').trim();
-                        if (!raw || raw.length > 45) continue;
-                        if (!isNodeVisible(el)) continue;
-                        const r = el.getBoundingClientRect();
-                        if (r.height > 60) continue;
-
-                        if (/^Ad\s*[\·•\-:|–]\s*\d+/i.test(raw) ||
-                            /^Ad\s+\d+\s+of\s+\d+/i.test(raw) ||
-                            /^Advertisement$/i.test(raw) ||
-                            /^Your\s+(video|show|movie|stream)\s+will\s+(resume|start)\s+in/i.test(raw) ||
-                            /^Up next after ad/i.test(raw)) {
-                            return true;
-                        }
-                        if (/^Ad$/i.test(raw) || /^Sponsored$/i.test(raw)) {
-                            const inCorner = (r.top < vRect.top + vRect.height * 0.28) ||
-                                (r.left < vRect.left + vRect.width * 0.28) ||
-                                (r.right > vRect.right - vRect.width * 0.28);
-                            if (inCorner) return true;
-                        }
-                    }
-                    return false;
-                };
-
-                const runHotstarAdPass = () => {
-                    if (!isHotstar) return;
-                    dismissHotstarPromo();
-                    try {
-                        const videos = document.querySelectorAll('video');
-                        let video = null;
-                        for (let i = 0; i < videos.length; i++) {
-                            if (!videos[i].paused && !videos[i].ended) { video = videos[i]; break; }
-                        }
-                        if (!video && videos.length > 0) video = videos[0];
-
-                        if (video && !hsFastTimer) {
-                            hsFastTimer = setInterval(runHotstarAdPass, 450);
-                        } else if (!video && hsFastTimer) {
-                            clearInterval(hsFastTimer);
-                            hsFastTimer = null;
-                        }
-
-                        if (!video) {
-                            if (hsInAd) {
-                                hsInAd = false;
-                                hsAdMissCount = 0;
-                                updateHsBadge(false, '');
-                            }
-                            return;
-                        }
-
-                        const player = findPlayerContainer(video);
-                        const skipped = detectAndClickHotstarSkip(player);
-                        const isAd = skipped || detectHotstarAdBadge(player, video);
-
-                        if (isAd) {
-                            hsAdMissCount = 0;
-                            if (!hsInAd) {
-                                hsInAd = true;
-                                hsSavedMuted = Boolean(video.muted);
-                                hsSavedRate = (video.playbackRate > 0 && video.playbackRate <= 4) ? video.playbackRate : 1;
-                            }
-                            hsAdVideo = video;
-                            if (!video.muted) video.muted = true;
-                            const isLive = !isFinite(video.duration) || video.duration <= 0;
-                            if (!isLive) {
-                                try {
-                                    if (video.playbackRate !== 16) video.playbackRate = 16;
-                                } catch(e) {}
-                                if (video.readyState >= 1 && video.duration <= 95 &&
-                                    video.currentTime < video.duration - 0.35) {
-                                    try {
-                                        video.currentTime = Math.max(0, video.duration - 0.15);
-                                    } catch(e) {}
-                                }
-                                updateHsBadge(true, 'Ad Muted • Skipping');
-                            } else {
-                                updateHsBadge(true, 'Ad Muted (Live)');
-                            }
-                        } else if (hsInAd) {
-                            hsAdMissCount++;
-                            if (hsAdMissCount >= 2) {
-                                hsInAd = false;
-                                hsAdMissCount = 0;
-                                try {
-                                    if (hsAdVideo) {
-                                        hsAdVideo.muted = hsSavedMuted;
-                                        hsAdVideo.playbackRate = hsSavedRate;
-                                    }
-                                    if (video && video !== hsAdVideo) {
-                                        video.muted = hsSavedMuted;
-                                        video.playbackRate = hsSavedRate;
-                                    }
-                                } catch(e) {}
-                                hsAdVideo = null;
-                                updateHsBadge(false, '');
-                            }
-                        }
-                    } catch(e) {}
-                };
-
-                const tick = () => {
-                    injectCss();
-                    if (wantDesktop && window._unkisEnforceViewport) window._unkisEnforceViewport();
-                    try {
-                        const videos = document.querySelectorAll('video');
-                        for (let i = 0; i < videos.length; i++) hookVideo(videos[i]);
-                        syncMediaState();
-                    } catch(e) {}
-                    if (isYouTube) {
-                        attachPlayerObserver();
-                        runYouTubeAdPass();
-                    } else if (isHotstar) {
-                        runHotstarAdPass();
-                    }
-                };
-                tick();
-                setInterval(tick, isYouTube ? 800 : 1500);
-            })();
-        """.trimIndent()
-        view?.evaluateJavascript(js, null)
     }
 
     private fun setupUrlScreen() {
@@ -2104,11 +2457,12 @@ class MainActivity : AppCompatActivity() {
             else "https://www.google.com/search?q=${Uri.encode(input)}"
         }
         hideKeyboard()
-        tabUrls[activeTab] = input
-        tabNames[activeTab] = Uri.parse(input).host ?: "Loading..."
+        val active = UnkisEngine.activeTab
+        UnkisEngine.tabUrls[active] = input
+        UnkisEngine.tabNames[active] = Uri.parse(input).host ?: "Loading..."
         urlInput.text.clear()
-        saveState()
-        openTab(activeTab, freshStart = false)
+        UnkisEngine.saveState()
+        openTab(active, freshStart = false)
     }
 
     private fun setupTabOverlay() {
@@ -2155,7 +2509,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val titleTv = TextView(this).apply {
-                text = tabNames[i]
+                text = UnkisEngine.tabNames[i]
                 textSize = 17f
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
@@ -2185,7 +2539,6 @@ class MainActivity : AppCompatActivity() {
         tabOverlay.addView(overlayHintText)
     }
 
-    // Exact on-screen card center midpoints + hysteresis prevent Tab 3 -> Tab 2 jumps
     private fun resolveTabAtRawX(rawX: Float, currentTab: Int, useHysteresis: Boolean): Int {
         val loc = IntArray(2)
         val mid01: Float
@@ -2235,8 +2588,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateOverlayUI() {
         for (i in 0..2) {
-            val pcTag = if (desktopMode[i]) " [PC]" else ""
-            tabTitles[i].text = if (tabUrls[i].isEmpty()) "Empty Tab$pcTag" else "${tabNames[i]}$pcTag"
+            val pcTag = if (UnkisEngine.desktopMode[i]) " [PC]" else ""
+            tabTitles[i].text = if (UnkisEngine.tabUrls[i].isEmpty()) "Empty Tab$pcTag" else "${UnkisEngine.tabNames[i]}$pcTag"
             val isSelected = (i == highlightedTab)
             val bgColor = when {
                 overlayActionMode == 2 -> "#121216"
@@ -2310,7 +2663,7 @@ class MainActivity : AppCompatActivity() {
                 longPressRunnable?.let { handler.removeCallbacks(it) }
                 longPressRunnable = Runnable {
                     isOverlayOpen = true
-                    highlightedTab = activeTab
+                    highlightedTab = UnkisEngine.activeTab
                     overlayActionMode = 0
                     overlayStartY = lastRawY
                     tabAnchorX = lastRawX
@@ -2397,7 +2750,6 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val newTab = if (newMode == 1) {
-                        // Hard-locked while Reset mode is active so thumb curve never switches tab
                         oldTab
                     } else {
                         val upwardPull = (curY - tabAnchorY) < -upwardLockDeltaYPx &&
@@ -2439,7 +2791,6 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
                 if (isOverlayOpen) {
-                    // Commit the exact tab & mode shown on screen — ignore noisy lift-off coordinate shift
                     val finalTab = highlightedTab
                     val finalMode = overlayActionMode
 
@@ -2453,20 +2804,20 @@ class MainActivity : AppCompatActivity() {
                         2 -> return true
                         1 -> {
                             if (customView != null) hideFullscreen()
-                            activeTab = finalTab
-                            tabUrls[activeTab] = ""
-                            tabNames[activeTab] = "Empty Tab"
-                            desktopMode[activeTab] = false
-                            saveState()
-                            openTab(activeTab, freshStart = false)
+                            UnkisEngine.activeTab = finalTab
+                            UnkisEngine.tabUrls[finalTab] = ""
+                            UnkisEngine.tabNames[finalTab] = "Empty Tab"
+                            UnkisEngine.desktopMode[finalTab] = false
+                            UnkisEngine.saveState()
+                            openTab(finalTab, freshStart = false)
                             Toast.makeText(this, "Tab ${finalTab + 1} cleared", Toast.LENGTH_SHORT).show()
                         }
                         else -> {
-                            if (activeTab != finalTab) {
+                            if (UnkisEngine.activeTab != finalTab) {
                                 if (customView != null) hideFullscreen()
-                                activeTab = finalTab
-                                saveState()
-                                openTab(activeTab, freshStart = false)
+                                UnkisEngine.activeTab = finalTab
+                                UnkisEngine.saveState()
+                                openTab(finalTab, freshStart = false)
                             }
                         }
                     }
@@ -2493,68 +2844,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openTab(index: Int, freshStart: Boolean) {
-        applyDesktopSettings(desktopMode[index])
-        isVideoPlaying = false
+        UnkisEngine.applyDesktopSettings(UnkisEngine.desktopMode[index])
+        UnkisEngine.setPlayingFlag(false)
         updateKeepScreenOn()
-        val url = tabUrls[index]
+        val url = UnkisEngine.tabUrls[index]
         webView.stopLoading()
         if (url.isEmpty()) {
-            stopMediaServiceQuietly()
+            MediaPlaybackService.stopFromApp(applicationContext)
             webView.loadUrl("about:blank")
             webView.visibility = View.GONE
             urlScreen.visibility = View.VISIBLE
         } else {
+            MediaPlaybackService.stopFromApp(applicationContext)
             urlScreen.visibility = View.GONE
             webView.visibility = View.VISIBLE
             webView.setInitialScale(0)
             webView.scrollTo(0, 0)
-            val targetUrl = if (freshStart) getRootUrl(url) else url
+            val targetUrl = if (freshStart) UnkisEngine.getRootUrl(url) else url
             webView.loadUrl(targetUrl)
         }
-    }
-
-    private fun getRootUrl(url: String): String {
-        return try {
-            val uri = Uri.parse(url)
-            "${uri.scheme}://${uri.host}/"
-        } catch (_: Exception) {
-            url
-        }
-    }
-
-    private fun saveState() {
-        val sb = StringBuilder().append(activeTab)
-        for (i in 0..2) {
-            val root = getRootUrl(tabUrls[i]).takeIf { tabUrls[i].isNotEmpty() } ?: ""
-            sb.append('|').append(root).append('#').append(tabNames[i]).append('#').append(desktopMode[i])
-        }
-        val key = sb.toString()
-        if (key == lastSavedStateKey) return
-        lastSavedStateKey = key
-
-        val prefs = getSharedPreferences("unkis_prefs_v2", Context.MODE_PRIVATE).edit()
-        prefs.putInt("active_tab", activeTab)
-        for (i in 0..2) {
-            prefs.putString("url_$i", getRootUrl(tabUrls[i]).takeIf { tabUrls[i].isNotEmpty() } ?: "")
-            prefs.putString("name_$i", tabNames[i])
-            prefs.putBoolean("desktop_$i", desktopMode[i])
-        }
-        prefs.apply()
-    }
-
-    private fun loadSavedState() {
-        val prefs = getSharedPreferences("unkis_prefs_v2", Context.MODE_PRIVATE)
-        activeTab = prefs.getInt("active_tab", 0)
-        val sb = StringBuilder().append(activeTab)
-        for (i in 0..2) {
-            val savedUrl = prefs.getString("url_$i", null)
-            val savedName = prefs.getString("name_$i", null)
-            if (savedUrl != null) tabUrls[i] = savedUrl
-            if (savedName != null) tabNames[i] = savedName
-            desktopMode[i] = prefs.getBoolean("desktop_$i", false)
-            sb.append('|').append(tabUrls[i]).append('#').append(tabNames[i]).append('#').append(desktopMode[i])
-        }
-        lastSavedStateKey = sb.toString()
     }
 
     private fun vibrateTick() {
@@ -2616,11 +2924,18 @@ class MainActivity : AppCompatActivity() {
         longPressRunnable?.let { handler.removeCallbacks(it) }
         cancelTwoFingerHold()
         setOverlayGestureExclusion(false, 0f)
-        MediaPlaybackService.onTogglePlayPause = null
-        MediaPlaybackService.onSkipPrevious = null
-        MediaPlaybackService.onSkipNext = null
-        MediaPlaybackService.onStopPlayback = null
-        stopMediaServiceQuietly()
+
+        if (customView != null) {
+            hideFullscreen()
+        }
+
+        val mediaPlayingNow = UnkisEngine.isVideoPlaying || MediaPlaybackService.isCurrentlyPlaying
+        val keepAlive = isChangingConfigurations || (mediaPlayingNow && MediaPlaybackService.isRunning)
+
+        if (!keepAlive) {
+            MediaPlaybackService.stopFromApp(applicationContext)
+        }
+        UnkisEngine.detachHost(keepWebViewAlive = keepAlive)
         super.onDestroy()
     }
 }

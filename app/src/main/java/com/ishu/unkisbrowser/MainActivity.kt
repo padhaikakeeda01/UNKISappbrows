@@ -626,7 +626,7 @@ object UnkisEngine {
         }
     }
 
-    inner class MediaBridge {
+  class MediaBridge {
         @JavascriptInterface
         fun onMediaState(playing: Boolean, title: String, artist: String, artworkUrl: String) {
             mainHandler.post {

@@ -154,7 +154,6 @@ object UnkisEngine {
         }
     }
 
-    // Returns true if an already-loaded live WebView session was resumed without reloading
     @SuppressLint("SetJavaScriptEnabled")
     fun attachHost(activity: MainActivity, callback: HostCallback): Boolean {
         init(activity)
@@ -408,7 +407,7 @@ object UnkisEngine {
             if (wv != null) {
                 try {
                     wv.evaluateJavascript(
-                        "(function(){ document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch(e){} }); window._unkisLastMediaKey = ''; window._unkisHasActiveVideo = false; })();",
+                        "(function(){ document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch(e){} }); window._unkisLastMediaKey = ''; window._unkisHasActiveVideo = false; window._unkisConfirmedYtKey = ''; })();",
                         null
                     )
                 } catch (_: Exception) {}
@@ -626,7 +625,7 @@ object UnkisEngine {
         }
     }
 
-  class MediaBridge {
+    class MediaBridge {
         @JavascriptInterface
         fun onMediaState(playing: Boolean, title: String, artist: String, artworkUrl: String) {
             mainHandler.post {
@@ -634,6 +633,19 @@ object UnkisEngine {
                 webView?.allowBackgroundPlay = playing || MediaPlaybackService.isRunning
                 host?.onMediaPlayingChanged(playing)
                 startOrUpdateMediaService(playing, title, artist, artworkUrl)
+            }
+        }
+
+        @JavascriptInterface
+        fun clearMediaState() {
+            mainHandler.post {
+                if (isVideoPlaying || MediaPlaybackService.isRunning || MediaPlaybackService.isCurrentlyPlaying) {
+                    isVideoPlaying = false
+                    MediaPlaybackService.isCurrentlyPlaying = false
+                    webView?.allowBackgroundPlay = false
+                    host?.onMediaPlayingChanged(false)
+                    appContext?.let { MediaPlaybackService.stopFromApp(it) }
+                }
             }
         }
     }
@@ -793,13 +805,18 @@ object UnkisEngine {
                     enforceDesktopViewport();
                 }
 
-                if (window._unkisAdShieldV6) return;
-                window._unkisAdShieldV6 = true;
+                if (window._unkisAdShieldV7) return;
+                window._unkisAdShieldV7 = true;
                 window._unkisLastMediaKey = '';
                 window._unkisHasActiveVideo = false;
+                window._unkisConfirmedYtKey = '';
+
+                let mutedByAdBlock = false;
+                let hsInAd = false;
 
                 const pageHost = (location.hostname || '').toLowerCase();
                 const isYouTube = pageHost.indexOf('youtube.com') !== -1;
+                const isYouTubeMusic = pageHost.indexOf('music.youtube.com') !== -1;
                 const isHotstar = pageHost.indexOf('hotstar.com') !== -1 ||
                     pageHost.indexOf('jiohotstar.com') !== -1 ||
                     pageHost.indexOf('jiocinema.com') !== -1;
@@ -936,7 +953,83 @@ object UnkisEngine {
                 };
                 injectCss();
 
-                // 5. Extract Title, Artist & Thumbnail (no seek bar polling)
+                // 5. Strict Real Playback Filter (ignores YouTube search/feed previews & silent hero loops)
+                const isYouTubePlaybackPage = () => {
+                    if (!isYouTube) return false;
+                    if (isYouTubeMusic) return true;
+                    const p = location.pathname || '';
+                    if (p === '/watch' || p.indexOf('/watch/') === 0 ||
+                        p.indexOf('/shorts/') === 0 ||
+                        p.indexOf('/live/') === 0 ||
+                        p.indexOf('/embed/') === 0) {
+                        return true;
+                    }
+                    return /[?&]v=[a-zA-Z0-9_-]{11}/.test(location.search || '');
+                };
+
+                const getYtVideoKey = () => {
+                    const m = location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/) ||
+                        location.pathname.match(/\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]{11})/);
+                    return m && m[1] ? m[1] : (location.pathname + location.search);
+                };
+
+                const isInsideInlinePreview = (v) => {
+                    try {
+                        return Boolean(v.closest(
+                            'ytd-video-preview, ytm-video-preview, #inline-preview-player, .ytp-inline-preview-ui, ' +
+                            '[class*="inline-preview" i], [id*="inline-preview" i], ' +
+                            'ytm-media-item-thumbnail-overlay-view-model, ytd-rich-item-renderer, ' +
+                            'ytm-video-with-context-renderer, ytm-compact-video-renderer, ' +
+                            'ytd-video-renderer, ytd-compact-video-renderer, ytd-search-pyv-renderer, ytd-reel-item-renderer'
+                        ));
+                    } catch(e) {
+                        return false;
+                    }
+                };
+
+                const isTinyVisibleVideo = (v) => {
+                    if (window._unkisAppBg) return false;
+                    try {
+                        const r = v.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0 && (r.width < 120 || r.height < 80)) {
+                            return true;
+                        }
+                    } catch(e) {}
+                    return false;
+                };
+
+                const getRealActiveVideo = () => {
+                    if (isYouTube && !isYouTubePlaybackPage()) return null;
+
+                    const ytKey = isYouTube ? getYtVideoKey() : '';
+                    const vs = document.querySelectorAll('video');
+                    for (let i = 0; i < vs.length; i++) {
+                        const v = vs[i];
+                        if (v.paused || v.ended) continue;
+                        if (v.readyState < 1 || (v.readyState < 2 && v.currentTime <= 0)) continue;
+                        if (isTinyVisibleVideo(v)) continue;
+
+                        if (isYouTube) {
+                            if (isInsideInlinePreview(v)) continue;
+                            const isUnmuted = !v.muted && v.volume > 0;
+                            const isAdMuted = mutedByAdBlock && Boolean(document.querySelector('.ad-showing, .ad-interrupting'));
+                            const alreadyConfirmed = ytKey !== '' && window._unkisConfirmedYtKey === ytKey;
+                            if (!isUnmuted && !isAdMuted && !alreadyConfirmed) continue;
+                            if (isUnmuted && ytKey !== '') {
+                                window._unkisConfirmedYtKey = ytKey;
+                            }
+                            return v;
+                        } else {
+                            const isShortLoop = v.loop && isFinite(v.duration) && v.duration > 0 && v.duration <= 20;
+                            if (isShortLoop) continue;
+                            const isUnmuted = !v.muted && v.volume > 0;
+                            if (!isUnmuted && !(isHotstar && hsInAd)) continue;
+                            return v;
+                        }
+                    }
+                    return null;
+                };
+
                 const extractMediaMetadata = () => {
                     let title = '';
                     let artist = '';
@@ -989,22 +1082,28 @@ object UnkisEngine {
                     return { title, artist, artwork };
                 };
 
-                const hasAnyActiveVideo = () => {
-                    const vs = document.querySelectorAll('video');
-                    for (let i = 0; i < vs.length; i++) {
-                        const x = vs[i];
-                        if (!x.paused && !x.ended && (x.readyState >= 1 || x.currentTime > 0)) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-
-                const syncMediaState = (forcePlaying) => {
+                const syncMediaState = (forceCheckClear) => {
                     try {
                         if (!window.UnkisMedia) return;
-                        const active = (typeof forcePlaying === 'boolean') ? forcePlaying : hasAnyActiveVideo();
+
+                        // Leaving YouTube playback page (Back to Search / Home) immediately clears card & service
+                        if (isYouTube && !isYouTubePlaybackPage()) {
+                            const shouldClear = (window._unkisLastMediaKey !== '') || Boolean(forceCheckClear);
+                            window._unkisHasActiveVideo = false;
+                            window._unkisConfirmedYtKey = '';
+                            window._unkisLastMediaKey = '';
+                            if (shouldClear && window.UnkisMedia.clearMediaState) {
+                                window.UnkisMedia.clearMediaState();
+                            }
+                            return;
+                        }
+
+                        const active = Boolean(getRealActiveVideo());
                         window._unkisHasActiveVideo = active;
+
+                        // Never create a media card until a real video has actually started playing
+                        if (!active && window._unkisLastMediaKey === '') return;
+
                         const info = extractMediaMetadata();
                         const key = (active ? '1|' : '0|') + info.title + '|' + info.artist + '|' + info.artwork;
                         if (key === window._unkisLastMediaKey) return;
@@ -1014,21 +1113,33 @@ object UnkisEngine {
                 };
 
                 window._unkisPushMediaNow = () => {
+                    const hadKey = window._unkisLastMediaKey !== '';
                     window._unkisLastMediaKey = '';
-                    syncMediaState();
+                    syncMediaState(hadKey);
                 };
 
                 const hookVideo = (v) => {
                     try {
                         if (!v || v._unkisHooked) return;
                         v._unkisHooked = true;
-                        v.addEventListener('play', () => syncMediaState(true));
-                        v.addEventListener('playing', () => syncMediaState(true));
-                        v.addEventListener('pause', () => syncMediaState(hasAnyActiveVideo()));
-                        v.addEventListener('ended', () => syncMediaState(hasAnyActiveVideo()));
-                        if (!v.paused && !v.ended) syncMediaState(true);
+                        v.addEventListener('play', () => {
+                            syncMediaState();
+                            setTimeout(syncMediaState, 250);
+                        });
+                        v.addEventListener('playing', () => {
+                            syncMediaState();
+                            setTimeout(syncMediaState, 200);
+                        });
+                        v.addEventListener('pause', () => syncMediaState());
+                        v.addEventListener('ended', () => syncMediaState());
+                        if (!v.paused && !v.ended) syncMediaState();
                     } catch(e) {}
                 };
+
+                if (isYouTube) {
+                    window.addEventListener('yt-navigate-finish', () => setTimeout(syncMediaState, 150));
+                    window.addEventListener('popstate', () => setTimeout(syncMediaState, 150));
+                }
 
                 // 6. Instant YouTube Ad Skip (25ms debounced MutationObserver)
                 const ytSkipSelectors = [
@@ -1041,7 +1152,6 @@ object UnkisEngine {
                     '.ytp-ad-overlay-close-button',
                     '[id^="skip-button"] button'
                 ];
-                let mutedByAdBlock = false;
                 let observedPlayer = null;
                 let adPassQueued = false;
 
@@ -1105,7 +1215,6 @@ object UnkisEngine {
                 };
 
                 // 7. Special Hotstar Ultra Ad Module
-                let hsInAd = false;
                 let hsAdMissCount = 0;
                 let hsSavedMuted = false;
                 let hsSavedRate = 1;
@@ -1330,7 +1439,6 @@ object UnkisEngine {
                 };
 
                 const tick = () => {
-                    // Battery saver: completely skip DOM polling when in background with nothing playing
                     if (window._unkisAppBg && !window._unkisHasActiveVideo) {
                         return;
                     }
@@ -1371,7 +1479,7 @@ class MediaPlaybackService : Service() {
         const val ACTION_IDLE_CANCEL = "com.ishu.unkisbrowser.IDLE_CANCEL"
         const val ACTION_IDLE_SCHEDULE = "com.ishu.unkisbrowser.IDLE_SCHEDULE"
         const val ACTION_CUSTOM_STOP = "com.ishu.unkisbrowser.CUSTOM_STOP"
-        private const val IDLE_STOP_DELAY_MS = 5 * 60 * 1000L // 5 min paused in background => auto-cleanup
+        private const val IDLE_STOP_DELAY_MS = 5 * 60 * 1000L
 
         @Volatile
         var isRunning = false
@@ -1577,7 +1685,6 @@ class MediaPlaybackService : Service() {
         return if (isPlaying) START_STICKY else START_NOT_STICKY
     }
 
-    // Swiping the app from Recents keeps it alive ONLY while media is actively playing
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         if (isPlaying || isCurrentlyPlaying || UnkisEngine.isVideoPlaying) {
@@ -1972,7 +2079,6 @@ class MainActivity : AppCompatActivity(), UnkisEngine.HostCallback {
     private val tabLabels = ArrayList<TextView>(3)
     private val tabTitles = ArrayList<TextView>(3)
 
-    // Tab Switcher Gesture Variables (exact card hit-test + Reset hard-lock + thumb-arc guard)
     private val handler = Handler(Looper.getMainLooper())
     private var isOverlayOpen = false
     private var highlightedTab = 0
@@ -1993,7 +2099,6 @@ class MainActivity : AppCompatActivity(), UnkisEngine.HostCallback {
     private var modeHysteresisPx = 100f
     private var longPressRunnable: Runnable? = null
 
-    // 2-Finger 2-Second Hold -> Toggle Desktop Mode (per tab)
     private var isTwoFingerHoldActive = false
     private var suppressTouchUntilUp = false
     private var twoFingerHoldRunnable: Runnable? = null
@@ -2124,7 +2229,6 @@ class MainActivity : AppCompatActivity(), UnkisEngine.HostCallback {
         }
     }
 
-    // HostCallback overrides
     override fun onMediaPlayingChanged(playing: Boolean) {
         updateKeepScreenOn()
     }

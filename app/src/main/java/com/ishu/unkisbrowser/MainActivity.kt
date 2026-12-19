@@ -93,10 +93,12 @@ object UnkisEngine {
 
     private val emptyBytes = ByteArray(0)
     private val emptyJsonBytes = "{}".toByteArray(Charsets.UTF_8)
+    private val emptyVastBytes = "<VAST version=\"3.0\"></VAST>".toByteArray(Charsets.UTF_8)
 
+    // Fast-path video CDN, thumbnail, font & login hosts so stream chunks bypass keyword scanning completely
     private val fastAllowHosts = hashSetOf(
-        "ytimg.com", "gstatic.com", "fonts.googleapis.com",
-        "fonts.gstatic.com", "accounts.google.com", "lh3.googleusercontent.com"
+        "googlevideo.com", "ggpht.com", "ytimg.com", "gstatic.com",
+        "fonts.googleapis.com", "fonts.gstatic.com", "accounts.google.com", "lh3.googleusercontent.com"
     )
 
     private val adHosts = hashSetOf(
@@ -136,17 +138,16 @@ object UnkisEngine {
         "clmbtech.com", "adgebra.co.in", "timesinternet.in"
     )
 
+    // Tight ad-endpoint keywords (removed &oad=, adformat=, ad_type=, /ptracking that stall video playback)
     private val adUrlKeywords = arrayOf(
-        "/pagead/", "/api/stats/ads", "/ptracking", "/get_midroll_info",
-        "/youtubei/v1/player/ad_break", "adformat=", "&oad=", "ad_type=",
-        "doubleclick", "googlesyndication", "googleadservices", "/ads?",
-        "/adserver/", "/adclick", "popunder", "banner_ad", "/vast", "/vmap",
-        "/ima3", "imasdk", "/ad_break", "/ad-break", "/addecision", "ad_decision",
-        "ad_pod", "/ssai/beacon", "/adbeacon", "ad_tracking", "adtrack"
+        "/pagead/", "/api/stats/ads", "/get_midroll_info", "/youtubei/v1/player/ad_break",
+        "/adserver/", "/adclick", "popunder", "banner_ad", "/vast.xml", "/vmap.xml",
+        "/vast?", "/vmap?", "/ima3.js", "/ad_break", "/ad-break", "/addecision",
+        "/ad_decision", "/ad_pod", "/ssai/beacon", "/adbeacon", "/ad_tracking"
     )
 
     private val jsonAdKeywords = arrayOf(
-        "/api/", "ad_break", "ad-break", "addecision", "ad_decision", "midroll", "ad_pod"
+        "ad_break", "ad-break", "addecision", "ad_decision", "get_midroll_info", "ad_pod"
     )
 
     fun init(context: Context) {
@@ -243,22 +244,37 @@ object UnkisEngine {
                     if (scheme != "http" && scheme != "https") return null
                     val reqHost = uri.host?.lowercase()?.trimEnd('.') ?: return null
 
+                    // 1. Instant pass-through for video streams, thumbnails & logins
                     if (matchesDomainSet(reqHost, fastAllowHosts)) return null
 
+                    // 2. Fast-fail ad SDKs (404 triggers immediate onerror fallback) & drop trackers (204)
                     if (matchesDomainSet(reqHost, adHosts)) {
-                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
+                        val path = uri.path?.lowercase().orEmpty()
+                        val isScriptSdk = reqHost == "imasdk.googleapis.com" ||
+                            path.endsWith(".js") ||
+                            path.contains("/ima3")
+                        return if (isScriptSdk) {
+                            buildBlockedResponse(request, "application/javascript", 404, "Not Found", emptyBytes)
+                        } else {
+                            buildBlockedResponse(request, "text/plain", 204, "No Content", emptyBytes)
+                        }
                     }
 
+                    // 3. Narrow ad-endpoint keyword filter (never touches protected video streams)
                     if (!request.isForMainFrame) {
                         val fullUrl = uri.toString().lowercase()
                         if (isProtectedStreamUrl(fullUrl)) return null
                         for (kw in adUrlKeywords) {
                             if (fullUrl.contains(kw)) {
-                                val wantsJson = jsonAdKeywords.any { fullUrl.contains(it) }
-                                return if (wantsJson) {
-                                    WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(emptyJsonBytes))
-                                } else {
-                                    WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
+                                return when {
+                                    kw.contains("vast") || kw.contains("vmap") ->
+                                        buildBlockedResponse(request, "application/xml", 200, "OK", emptyVastBytes)
+                                    jsonAdKeywords.any { fullUrl.contains(it) } ->
+                                        buildBlockedResponse(request, "application/json", 200, "OK", emptyJsonBytes)
+                                    kw.endsWith(".js") || kw.contains("ima3") ->
+                                        buildBlockedResponse(request, "application/javascript", 404, "Not Found", emptyBytes)
+                                    else ->
+                                        buildBlockedResponse(request, "text/plain", 204, "No Content", emptyBytes)
                                 }
                             }
                         }
@@ -338,6 +354,32 @@ object UnkisEngine {
         return false
     }
 
+    private fun buildBlockedResponse(
+        request: WebResourceRequest,
+        mime: String,
+        statusCode: Int,
+        reason: String,
+        bytes: ByteArray
+    ): WebResourceResponse {
+        val headers = HashMap<String, String>(3)
+        val origin = request.requestHeaders?.get("Origin")
+            ?: request.requestHeaders?.get("origin")
+        if (!origin.isNullOrBlank()) {
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+        } else {
+            headers["Access-Control-Allow-Origin"] = "*"
+        }
+        return WebResourceResponse(
+            mime,
+            "utf-8",
+            statusCode,
+            reason,
+            headers,
+            ByteArrayInputStream(bytes)
+        )
+    }
+
     fun detachHost(keepWebViewAlive: Boolean) {
         host = null
         val wv = webView
@@ -350,7 +392,6 @@ object UnkisEngine {
         }
     }
 
-    // Called synchronously on Recents removal so nothing can re-trigger the service
     fun beginTaskShutdown() {
         isShuttingDown = true
         isVideoPlaying = false
@@ -685,9 +726,12 @@ object UnkisEngine {
     }
 
     private fun isProtectedStreamUrl(fullUrl: String): Boolean {
-        return fullUrl.contains(".m3u8") ||
+        return fullUrl.contains("/videoplayback") ||
+            fullUrl.contains(".m3u8") ||
             fullUrl.contains(".mpd") ||
             fullUrl.contains(".m4s") ||
+            fullUrl.contains(".mp4") ||
+            fullUrl.contains(".webm") ||
             fullUrl.contains(".ts?") ||
             fullUrl.endsWith(".ts") ||
             fullUrl.contains("/license") ||
@@ -839,8 +883,8 @@ object UnkisEngine {
                     enforceDesktopViewport();
                 }
 
-                if (window._unkisAdShieldV7) return;
-                window._unkisAdShieldV7 = true;
+                if (window._unkisAdShieldV8) return;
+                window._unkisAdShieldV8 = true;
                 window._unkisLastMediaKey = '';
                 window._unkisHasActiveVideo = false;
                 window._unkisConfirmedYtKey = '';
@@ -886,7 +930,7 @@ object UnkisEngine {
                     };
                 } catch(e) {}
 
-                // 3. Safe Ad-Array Stripping (YouTube deep + Hotstar conservative)
+                // 3. Fast Pre-Filtered Ad-Array Stripping (skips 99% of unrelated JSON calls)
                 const stripYouTubeAds = (obj) => {
                     if (!obj || typeof obj !== 'object') return obj;
                     if (Array.isArray(obj.adPlacements)) obj.adPlacements = [];
@@ -925,12 +969,45 @@ object UnkisEngine {
                     try {
                         const origParse = JSON.parse;
                         JSON.parse = function(text, reviver) {
-                            return cleaner(origParse.call(this, text, reviver));
+                            const data = origParse.call(this, text, reviver);
+                            if (data && typeof text === 'string') {
+                                if (isYouTube) {
+                                    if (text.indexOf('adPlacements') !== -1 ||
+                                        text.indexOf('playerAds') !== -1 ||
+                                        text.indexOf('adSlots') !== -1 ||
+                                        text.indexOf('adBreakHeartbeatParams') !== -1) {
+                                        return stripYouTubeAds(data);
+                                    }
+                                } else {
+                                    if (text.indexOf('adBreaks') !== -1 ||
+                                        text.indexOf('prerollAds') !== -1 ||
+                                        text.indexOf('midrollAds') !== -1 ||
+                                        text.indexOf('adPlacements') !== -1 ||
+                                        text.indexOf('playerAds') !== -1 ||
+                                        text.indexOf('adSlots') !== -1) {
+                                        return stripHotstarAdArrays(data);
+                                    }
+                                }
+                            }
+                            return data;
                         };
                     } catch(e) {}
                     try {
                         const origResJson = Response.prototype.json;
                         Response.prototype.json = function() {
+                            const resUrl = (this && this.url) ? this.url : '';
+                            const shouldClean = isYouTube
+                                ? (resUrl === '' ||
+                                   resUrl.indexOf('/youtubei/v1/player') !== -1 ||
+                                   resUrl.indexOf('/youtubei/v1/next') !== -1 ||
+                                   resUrl.indexOf('/youtubei/v1/reel') !== -1 ||
+                                   resUrl.indexOf('/youtubei/v1/browse') !== -1 ||
+                                   resUrl.indexOf('/youtubei/v1/search') !== -1)
+                                : (resUrl === '' ||
+                                   resUrl.indexOf('ad') !== -1 ||
+                                   resUrl.indexOf('play') !== -1 ||
+                                   resUrl.indexOf('watch') !== -1);
+                            if (!shouldClean) return origResJson.call(this);
                             return origResJson.call(this).then(data => cleaner(data));
                         };
                     } catch(e) {}
@@ -1173,7 +1250,7 @@ object UnkisEngine {
                     window.addEventListener('popstate', () => setTimeout(syncMediaState, 150));
                 }
 
-                // 6. Instant YouTube Ad Skip (25ms debounced MutationObserver)
+                // 6. Fast, Cooldown-Safe YouTube Ad Skip (prevents buffering/seek-storm stalls)
                 const ytSkipSelectors = [
                     '.ytp-ad-skip-button',
                     '.ytp-ad-skip-button-modern',
@@ -1185,37 +1262,73 @@ object UnkisEngine {
                     '[id^="skip-button"] button'
                 ];
                 let observedPlayer = null;
+                let playerClassObs = null;
+                let playerChildObs = null;
                 let adPassQueued = false;
+                let lastYtAdSeekTs = 0;
+                let ytSavedMuted = false;
+
+                const scheduleYouTubeAdPass = (delayMs) => {
+                    if (adPassQueued) return;
+                    adPassQueued = true;
+                    setTimeout(() => {
+                        adPassQueued = false;
+                        runYouTubeAdPass();
+                    }, delayMs);
+                };
 
                 const runYouTubeAdPass = () => {
                     if (!isYouTube) return;
                     try {
-                        const videos = document.querySelectorAll('video');
-                        let video = null;
-                        for (let i = 0; i < videos.length; i++) {
-                            if (!videos[i].paused) { video = videos[i]; break; }
-                        }
-                        if (!video && videos.length > 0) video = videos[0];
+                        const player = observedPlayer ||
+                            document.getElementById('movie_player') ||
+                            document.querySelector('.html5-video-player');
+                        const ad = player
+                            ? (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'))
+                            : Boolean(document.querySelector('.ad-showing, .ad-interrupting'));
 
-                        const ad = document.querySelector('.ad-showing, .ad-interrupting');
-                        if (ad && video) {
-                            if (!video.muted) {
-                                video.muted = true;
+                        if (!ad && !mutedByAdBlock) {
+                            const overlayClose = document.querySelector('.ytp-ad-overlay-close-button');
+                            if (overlayClose) overlayClose.click();
+                            return;
+                        }
+
+                        const video = (player && player.querySelector('video')) || document.querySelector('video');
+                        if (!video) return;
+
+                        if (ad) {
+                            if (!mutedByAdBlock) {
+                                ytSavedMuted = Boolean(video.muted);
                                 mutedByAdBlock = true;
                             }
-                            if (video.playbackRate !== 16) video.playbackRate = 16;
-                            if (video.readyState >= 1 && isFinite(video.duration) &&
-                                video.duration > 0 && video.duration < 600) {
-                                video.currentTime = Math.max(0, video.duration - 0.1);
+                            if (!video.muted) video.muted = true;
+
+                            for (let i = 0; i < ytSkipSelectors.length; i++) {
+                                const btn = document.querySelector(ytSkipSelectors[i]);
+                                if (btn) {
+                                    btn.click();
+                                    break;
+                                }
                             }
-                        } else if (mutedByAdBlock && video) {
-                            video.muted = false;
+
+                            // Only speed-up & single-jump AFTER buffering (readyState >= 2) with 1200ms cooldown
+                            if (video.readyState >= 2) {
+                                if (video.playbackRate !== 16) video.playbackRate = 16;
+                                const now = Date.now();
+                                if (isFinite(video.duration) &&
+                                    video.duration > 0.6 &&
+                                    video.duration < 600 &&
+                                    video.currentTime < video.duration - 0.5 &&
+                                    now - lastYtAdSeekTs > 1200) {
+                                    lastYtAdSeekTs = now;
+                                    try { video.currentTime = Math.max(0, video.duration - 0.15); } catch(e) {}
+                                }
+                            }
+                        } else if (mutedByAdBlock) {
+                            video.muted = ytSavedMuted;
                             video.playbackRate = 1;
                             mutedByAdBlock = false;
-                        }
-                        for (let i = 0; i < ytSkipSelectors.length; i++) {
-                            const btn = document.querySelector(ytSkipSelectors[i]);
-                            if (btn) btn.click();
+                            lastYtAdSeekTs = 0;
                         }
                     } catch(e) {}
                 };
@@ -1225,28 +1338,36 @@ object UnkisEngine {
                     try {
                         const player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
                         if (player && player !== observedPlayer) {
-                            if (window._unkisPlayerObs) window._unkisPlayerObs.disconnect();
+                            if (playerClassObs) playerClassObs.disconnect();
+                            if (playerChildObs) playerChildObs.disconnect();
                             observedPlayer = player;
-                            window._unkisPlayerObs = new MutationObserver(() => {
+
+                            // Watch class changes ONLY on the player container itself (zero spinner/bar spam)
+                            playerClassObs = new MutationObserver(() => {
                                 if (window._unkisAppBg && !window._unkisHasActiveVideo) return;
-                                if (adPassQueued) return;
-                                adPassQueued = true;
-                                setTimeout(() => {
-                                    adPassQueued = false;
-                                    runYouTubeAdPass();
-                                }, 25);
+                                scheduleYouTubeAdPass(80);
                             });
-                            window._unkisPlayerObs.observe(player, {
-                                childList: true,
-                                subtree: true,
+                            playerClassObs.observe(player, {
                                 attributes: true,
                                 attributeFilter: ['class']
                             });
+
+                            // Watch child skip buttons ONLY when an ad is actually active
+                            playerChildObs = new MutationObserver(() => {
+                                if (window._unkisAppBg && !window._unkisHasActiveVideo) return;
+                                if (!player.classList.contains('ad-showing') && !player.classList.contains('ad-interrupting')) return;
+                                scheduleYouTubeAdPass(150);
+                            });
+                            playerChildObs.observe(player, {
+                                childList: true,
+                                subtree: true
+                            });
+                            window._unkisPlayerObs = playerClassObs;
                         }
                     } catch(e) {}
                 };
 
-                // 7. Special Hotstar Ultra Ad Module
+                // 7. Optimized Hotstar Ultra Ad Module (text-first check avoids forced layout reflows)
                 let hsAdMissCount = 0;
                 let hsSavedMuted = false;
                 let hsSavedRate = 1;
@@ -1254,6 +1375,7 @@ object UnkisEngine {
                 let hsBadge = null;
                 let hsPromoDismissed = false;
                 let hsFastTimer = null;
+                let lastHsSeekTs = 0;
 
                 const updateHsBadge = (visible, label) => {
                     try {
@@ -1338,9 +1460,8 @@ object UnkisEngine {
                     const btns = player.querySelectorAll('button, [role="button"]');
                     for (let i = 0; i < btns.length; i++) {
                         const b = btns[i];
-                        if (!isNodeVisible(b)) continue;
-                        const t = (b.innerText || '').trim();
-                        if (/^skip(\s+ad)?$/i.test(t)) {
+                        const t = (b.textContent || '').trim();
+                        if (t.length > 0 && t.length <= 12 && /^skip(\s+ad)?$/i.test(t) && isNodeVisible(b)) {
                             b.click();
                             return true;
                         }
@@ -1356,32 +1477,35 @@ object UnkisEngine {
                         if (isNodeVisible(adEls[i])) return true;
                     }
 
-                    const vRect = video.getBoundingClientRect();
+                    // Filter purely by textContent BEFORE calling getBoundingClientRect/getComputedStyle
                     const nodes = player.querySelectorAll('span, div, p, label');
-                    const cap = Math.min(nodes.length, 320);
+                    const cap = Math.min(nodes.length, 260);
+                    let vRect = null;
                     for (let i = 0; i < cap; i++) {
                         const el = nodes[i];
                         if (el.id === 'unkis-hs-ad-badge' || el.children.length > 1) continue;
-                        if (el.closest('[class*="subtitle" i], [class*="caption" i]')) continue;
                         const raw = (el.textContent || '').trim();
                         if (!raw || raw.length > 45) continue;
+
+                        const isLongAdText = /^Ad\s*[\·•\-:|–]\s*\d+/i.test(raw) ||
+                            /^Ad\s+\d+\s+of\s+\d+/i.test(raw) ||
+                            /^Advertisement$/i.test(raw) ||
+                            /^Your\s+(video|show|movie|stream)\s+will\s+(resume|start)\s+in/i.test(raw) ||
+                            /^Up next after ad/i.test(raw);
+                        const isShortAdText = !isLongAdText && (/^Ad$/i.test(raw) || /^Sponsored$/i.test(raw));
+                        if (!isLongAdText && !isShortAdText) continue;
+
+                        if (el.closest('[class*="subtitle" i], [class*="caption" i]')) continue;
                         if (!isNodeVisible(el)) continue;
                         const r = el.getBoundingClientRect();
                         if (r.height > 60) continue;
 
-                        if (/^Ad\s*[\·•\-:|–]\s*\d+/i.test(raw) ||
-                            /^Ad\s+\d+\s+of\s+\d+/i.test(raw) ||
-                            /^Advertisement$/i.test(raw) ||
-                            /^Your\s+(video|show|movie|stream)\s+will\s+(resume|start)\s+in/i.test(raw) ||
-                            /^Up next after ad/i.test(raw)) {
-                            return true;
-                        }
-                        if (/^Ad$/i.test(raw) || /^Sponsored$/i.test(raw)) {
-                            const inCorner = (r.top < vRect.top + vRect.height * 0.28) ||
-                                (r.left < vRect.left + vRect.width * 0.28) ||
-                                (r.right > vRect.right - vRect.width * 0.28);
-                            if (inCorner) return true;
-                        }
+                        if (isLongAdText) return true;
+                        if (!vRect) vRect = video.getBoundingClientRect();
+                        const inCorner = (r.top < vRect.top + vRect.height * 0.28) ||
+                            (r.left < vRect.left + vRect.width * 0.28) ||
+                            (r.right > vRect.right - vRect.width * 0.28);
+                        if (inCorner) return true;
                     }
                     return false;
                 };
@@ -1404,9 +1528,10 @@ object UnkisEngine {
                         }
                         if (!video && videos.length > 0) video = videos[0];
 
-                        if (video && !hsFastTimer) {
+                        // Faster polling only while actively inside an ad; 800ms otherwise keeps playback smooth
+                        if (video && hsInAd && !hsFastTimer) {
                             hsFastTimer = setInterval(runHotstarAdPass, 450);
-                        } else if (!video && hsFastTimer) {
+                        } else if ((!video || !hsInAd) && hsFastTimer) {
                             clearInterval(hsFastTimer);
                             hsFastTimer = null;
                         }
@@ -1435,14 +1560,19 @@ object UnkisEngine {
                             if (!video.muted) video.muted = true;
                             const isLive = !isFinite(video.duration) || video.duration <= 0;
                             if (!isLive) {
-                                try {
-                                    if (video.playbackRate !== 16) video.playbackRate = 16;
-                                } catch(e) {}
-                                if (video.readyState >= 1 && video.duration <= 95 &&
-                                    video.currentTime < video.duration - 0.35) {
+                                if (video.readyState >= 2) {
                                     try {
-                                        video.currentTime = Math.max(0, video.duration - 0.15);
+                                        if (video.playbackRate !== 16) video.playbackRate = 16;
                                     } catch(e) {}
+                                    const now = Date.now();
+                                    if (video.duration <= 95 &&
+                                        video.currentTime < video.duration - 0.5 &&
+                                        now - lastHsSeekTs > 1200) {
+                                        lastHsSeekTs = now;
+                                        try {
+                                            video.currentTime = Math.max(0, video.duration - 0.15);
+                                        } catch(e) {}
+                                    }
                                 }
                                 updateHsBadge(true, 'Ad Muted • Skipping');
                             } else {
@@ -1453,6 +1583,7 @@ object UnkisEngine {
                             if (hsAdMissCount >= 2) {
                                 hsInAd = false;
                                 hsAdMissCount = 0;
+                                lastHsSeekTs = 0;
                                 try {
                                     if (hsAdVideo) {
                                         hsAdVideo.muted = hsSavedMuted;
@@ -1490,7 +1621,7 @@ object UnkisEngine {
                 };
                 window._unkisTickNow = tick;
                 tick();
-                setInterval(tick, isYouTube ? 800 : 1500);
+                setInterval(tick, (isYouTube || isHotstar) ? 800 : 1500);
             })();
         """.trimIndent()
         view?.evaluateJavascript(js, null)
@@ -1725,11 +1856,9 @@ class MediaPlaybackService : Service() {
                 updateMediaSessionAndNotification()
             }
         }
-        // START_NOT_STICKY prevents Android from resurrecting the service/notification after Recents swipe
         return START_NOT_STICKY
     }
 
-    // Recents swipe / Clear All => stop everything immediately (audio, Dynamic Island, 1 app active, WebView)
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         UnkisEngine.beginTaskShutdown()
